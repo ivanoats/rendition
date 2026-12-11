@@ -158,7 +158,11 @@ where
         )
             .into_response(),
         Ok(params) => {
-            let formats = auto.then(|| transform::negotiate_format(&headers));
+            let formats = if auto {
+                Some(transform::negotiate_format(&headers).await)
+            } else {
+                None
+            };
             serve_variant(&state, &asset_path, params, formats, selection).await
         }
         Err(message) => (StatusCode::BAD_REQUEST, message).into_response(),

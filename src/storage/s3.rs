@@ -270,8 +270,17 @@ impl S3Storage {
     ) -> Result<MediaRead, StorageError> {
         if selection == ByteSelection::All {
             let out = self.get_object(key, None, None).await?;
+            let length = object_length(out.content_length())?;
+            if length == 0 {
+                if !collect_body(out.body).await?.is_empty() {
+                    return Err(StorageError::Other {
+                        source: "unexpected nonempty S3 body".into(),
+                    });
+                }
+                return Ok(MediaRead::new(0, tokio::io::empty(), None));
+            }
             return Ok(MediaRead::new(
-                object_length(out.content_length())?,
+                length,
                 out.body.into_async_read(),
                 Some(self.call_timeout),
             ));
@@ -313,16 +322,38 @@ impl StorageBackend for S3Storage {
         selection: ByteSelection,
     ) -> Result<MediaRead, StorageError> {
         let started = Instant::now();
-        let result = match compose_key(&self.prefix, path) {
-            Ok(key) => {
-                self.circuit_breaker
-                    .call(self.with_retries("open_media", || self.fetch_media(&key, selection)))
-                    .await
-            }
-            Err(err) => Err(err),
+        let key = compose_key(&self.prefix, path)
+            .inspect_err(|_| self.record("open_media", Outcome::InvalidPath, started))?;
+        let permit = self
+            .circuit_breaker
+            .begin_stream()
+            .inspect_err(|_| self.record("open_media", Outcome::CircuitOpen, started))?;
+        let metrics = self.metrics.clone();
+        let finish = move |outcome| {
+            permit.finish(matches!(outcome, Outcome::Unavailable | Outcome::Timeout));
+            metrics.record("open_media", outcome, started.elapsed());
         };
-        self.record("open_media", outcome_of(&result), started);
-        result
+        let result = self
+            .with_retries("open_media", || self.fetch_media(&key, selection))
+            .await;
+        match result {
+            Ok(mut media) => {
+                if selection
+                    .resolve(media.total)
+                    .is_some_and(|range| !range.is_empty())
+                {
+                    media.on_finish(finish);
+                } else {
+                    finish(Outcome::Success);
+                }
+                Ok(media)
+            }
+            Err(err) => {
+                let result = Err(err);
+                finish(outcome_of(&result));
+                result
+            }
+        }
     }
 
     #[instrument(skip(self), fields(backend = "s3", op = "get"))]

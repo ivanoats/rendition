@@ -19,15 +19,19 @@ impl AutoFormats {
     }
 }
 
-pub(crate) fn negotiate_format(headers: &HeaderMap) -> AutoFormats {
+pub(crate) async fn negotiate_format(headers: &HeaderMap) -> AutoFormats {
+    static FORMATS: tokio::sync::OnceCell<(bool, bool)> = tokio::sync::OnceCell::const_new();
+    let &(avif, webp) = FORMATS
+        .get_or_init(|| async {
+            tokio::task::spawn_blocking(|| (super::avif_supported(), super::webp_supported()))
+                .await
+                .expect("encoder capability probe panicked")
+        })
+        .await;
     let values = headers.get_all(header::ACCEPT);
     let ranges = values.iter().filter_map(|v| v.to_str().ok());
     let default = (!headers.contains_key(header::ACCEPT)).then_some("*/*");
-    select_formats(
-        ranges.chain(default),
-        super::avif_supported(),
-        super::webp_supported(),
-    )
+    select_formats(ranges.chain(default), avif, webp)
 }
 
 fn select_formats<'a>(

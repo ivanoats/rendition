@@ -96,6 +96,16 @@ impl CircuitBreaker {
         }
     }
 
+    pub(super) fn begin_stream(self: &Arc<Self>) -> Result<StreamPermit, StorageError> {
+        match self.begin_call() {
+            BeginCall::Reject => Err(StorageError::CircuitOpen),
+            BeginCall::Proceed { half_open } => Ok(StreamPermit {
+                breaker: self.clone(),
+                half_open,
+            }),
+        }
+    }
+
     // Pre-call transitions. Returns whether to proceed and, if so,
     // whether the call is a half-open probe.
     fn begin_call(&self) -> BeginCall {
@@ -135,6 +145,10 @@ impl CircuitBreaker {
             Err(StorageError::Unavailable { .. }) | Err(StorageError::Timeout { .. })
         );
 
+        self.record_result(failed, half_open);
+    }
+
+    fn record_result(&self, failed: bool, half_open: bool) {
         let mut state = self.state.lock().expect("breaker state mutex poisoned");
         match &mut *state {
             State::Closed {
@@ -178,6 +192,28 @@ impl CircuitBreaker {
     }
 }
 
+pub(super) struct StreamPermit {
+    breaker: Arc<CircuitBreaker>,
+    half_open: bool,
+}
+
+impl StreamPermit {
+    pub(super) fn finish(mut self, failed: bool) {
+        self.breaker.record_result(failed, self.half_open);
+        self.half_open = false;
+    }
+}
+
+impl Drop for StreamPermit {
+    fn drop(&mut self) {
+        if self.half_open {
+            if let State::HalfOpen { probe_in_flight } = &mut *self.breaker.state.lock().unwrap() {
+                *probe_in_flight = false;
+            }
+        }
+    }
+}
+
 enum BeginCall {
     Proceed { half_open: bool },
     Reject,
@@ -204,6 +240,21 @@ mod tests {
         StorageError::Unavailable {
             source: "backend down".into(),
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stream_body_failures_open_breaker_and_cancelled_probe_can_be_retried() {
+        let breaker = Arc::new(breaker(2, 10));
+        breaker.begin_stream().unwrap().finish(true);
+        drop(breaker.begin_stream().unwrap());
+        breaker.begin_stream().unwrap().finish(true);
+        assert!(breaker.is_open());
+        tokio::time::advance(Duration::from_millis(10)).await;
+        let probe = breaker.begin_stream().unwrap();
+        assert!(breaker.begin_stream().is_err());
+        drop(probe);
+        breaker.begin_stream().unwrap().finish(false);
+        assert!(!breaker.is_open());
     }
 
     #[tokio::test]
