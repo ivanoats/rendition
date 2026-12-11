@@ -62,3 +62,72 @@ async fn correlate(State(listener): State<Listener>, mut request: Request, next:
     }
     response
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        body::{to_bytes, Body},
+        http::StatusCode,
+        routing::get,
+    };
+    use proptest::prelude::*;
+    use tower::Service;
+
+    async fn round_trip(router: &mut Router, values: &[&str]) -> Uuid {
+        let mut request = Request::builder().uri("/");
+        for value in values {
+            request = request.header(REQUEST_ID, *value);
+        }
+        let response = router
+            .as_service()
+            .call(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut values = response.headers().get_all(REQUEST_ID).iter();
+        let value = values.next().unwrap().to_str().unwrap();
+        assert!(values.next().is_none());
+        let id = Uuid::parse_str(value).unwrap();
+        assert_eq!(value, id.hyphenated().to_string());
+        let seen_by_handler = to_bytes(response.into_body(), 36).await.unwrap();
+        assert_eq!(seen_by_handler.as_ref(), id.to_string().as_bytes());
+        id
+    }
+
+    proptest! {
+        #[test]
+        fn preserves_one_valid_uuid_and_replaces_other_header_sets(bytes in any::<[u8; 16]>()) {
+            let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            runtime.block_on(async {
+                let handler = get(|request: Request| async move {
+                    let id = request.extensions().get::<Uuid>().unwrap();
+                    assert_eq!(request.headers()[REQUEST_ID], id.to_string());
+                    id.to_string()
+                });
+                let mut router = trace_requests(Router::new().route("/", handler), Listener::Cdn);
+                // Leave every version and variant bit unconstrained.
+                let supplied = Uuid::from_bytes(bytes);
+                for representation in [
+                    supplied.simple().to_string().to_ascii_uppercase(),
+                    supplied.braced().to_string(),
+                    supplied.urn().to_string(),
+                    supplied.hyphenated().to_string(),
+                ] {
+                    prop_assert_eq!(round_trip(&mut router, &[&representation]).await, supplied);
+                }
+
+                let valid = supplied.to_string();
+                let invalid = format!("invalid-{valid}");
+                for values in [&[][..], &[invalid.as_str()], &[valid.as_str(), &valid],
+                               &[valid.as_str(), &invalid], &[invalid.as_str(), &valid]] {
+                    let generated = round_trip(&mut router, values).await;
+                    prop_assert_eq!(generated.get_version_num(), 4);
+                    prop_assert_eq!(generated.get_variant(), uuid::Variant::RFC4122);
+                    prop_assert_ne!(generated, supplied);
+                }
+                Ok(())
+            })?;
+        }
+    }
+}
