@@ -220,8 +220,11 @@ pub async fn apply_with_layer(
         params.dimensions_within(i32::MAX as u32),
         "invalid resize dimensions"
     );
-    let formats =
-        (params.fmt.as_deref() == Some("auto")).then(|| negotiate_format(&Default::default()));
+    let formats = if params.fmt.as_deref() == Some("auto") {
+        Some(negotiate_format(&Default::default()).await)
+    } else {
+        None
+    };
     let result = apply_for_request(source, params, original_content_type, formats, layer).await?;
     Ok((result.data, result.content_type))
 }
