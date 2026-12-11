@@ -6,9 +6,7 @@
 
 use axum::http::{header, HeaderValue, StatusCode};
 use axum_test::TestServer;
-use libvips::{ops, VipsApp};
 use std::fs;
-use std::sync::OnceLock;
 use tempfile::TempDir;
 
 #[path = "e2e/preset.rs"]
@@ -18,21 +16,7 @@ mod ranges;
 #[path = "e2e/watermark.rs"]
 mod watermark;
 
-// Keep a process-lifetime VipsApp so fixture creation doesn't trigger
-// vips_shutdown.  The transform pipeline creates its own static VipsApp via
-// the same pattern; libvips handles double-init as a no-op.
-static TEST_VIPS: OnceLock<VipsApp> = OnceLock::new();
-
-fn ensure_vips() {
-    TEST_VIPS.get_or_init(|| VipsApp::new("rendition_e2e", false).expect("vips init failed"));
-}
-
-fn make_fixture_jpeg(w: i32, h: i32) -> Vec<u8> {
-    ensure_vips();
-    let img = ops::black_with_opts(w, h, &ops::BlackOptions { bands: 3 })
-        .expect("failed to create fixture image");
-    ops::jpegsave_buffer(&img).expect("failed to encode fixture JPEG")
-}
+const FIXTURE_JPEG: &[u8] = include_bytes!("fixtures/black-64x64.jpg");
 
 fn write_edge_fixture(dir: &TempDir) -> image::RgbaImage {
     let image = image::RgbaImage::from_fn(48, 24, |x, y| {
@@ -45,8 +29,7 @@ fn write_edge_fixture(dir: &TempDir) -> image::RgbaImage {
 
 async fn setup() -> (TempDir, TestServer) {
     let dir = TempDir::new().expect("failed to create temp dir");
-    let jpeg = make_fixture_jpeg(64, 64);
-    fs::write(dir.path().join("sample.jpg"), &jpeg).expect("failed to write fixture");
+    fs::write(dir.path().join("sample.jpg"), FIXTURE_JPEG).expect("failed to write fixture");
 
     let config = rendition::config::AppConfig {
         assets_path: dir.path().to_path_buf(),
