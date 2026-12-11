@@ -12,7 +12,9 @@
 
 ## Context
 
-The execution plan already defines 7 units derived from the Application Design.
+This completed inception questionnaire records the original decomposition decisions. The [current execution plan](execution-plan.md) and [dependency graph](../application-design/unit-of-work-dependency.md) govern the remaining work.
+
+The execution plan defines seven units derived from the application design.
 This plan formalises them as unit-of-work artifacts and resolves three open
 decomposition questions. Fill each `[Answer]:` tag and reply "done".
 

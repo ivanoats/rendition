@@ -1,5 +1,8 @@
 # Component Methods
 
+These inception sketches describe intended responsibilities. The [implementation map](application-design.md#implementation-map) links to the current Rust interfaces. In particular, the CDN preset trait exposes a single read and the concrete Redis adapter serves admin CRUD.
+
+
 Method signatures for all components. Input/output types are described at the
 Rust type level. Detailed business rules (validation logic, pipeline sequencing,
 error handling branches) are defined in Functional Design (Construction phase).

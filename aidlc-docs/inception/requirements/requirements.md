@@ -129,8 +129,7 @@
   - `created_at` — the UTC datetime the embargo was created
   - `note` (optional) — a human-readable reason for the embargo
 - Embargo records MUST be persisted in durable storage that survives process restarts.
-  The storage backend for embargo state is an **open architectural decision** to be
-  resolved in Application Design (candidates: Redis with TTL, DynamoDB, PostgreSQL).
+  The selected backend is Redis with native embargo expiry. [ADR-0010](../../../docs/adr/0010-embargo-store-backend.md)
 - Embargo state MUST be reachable with ≤ 5 ms latency at P99 (hot-path check on every
   CDN request), making in-process caching of embargo state a mandatory optimisation.
 - A local in-memory read-through cache of embargo records MUST be maintained, with a

@@ -4,7 +4,7 @@
 
 | Decision | Choice |
 |---|---|
-| Development strategy | Sequential on `main` — one unit at a time, always releasable |
+| Development strategy | Integrate reviewed feature slices into `main` and verify the combined branch |
 | Integration test infrastructure | `testcontainers-rs` — real Docker containers in-process |
 | Feature activation | Config-gated, always-on — no compile-time feature flags |
 
@@ -18,7 +18,7 @@ Nothing else can start until this unit is complete and tested.
 **Deliverables:**
 
 - `src/config.rs` — `AppConfig` struct with all `RENDITION_*` fields; nested
-  `S3Config` and `OidcConfig`; `envy::prefixed("RENDITION_")` loading;
+  `S3Settings` and `OidcConfig`; `envy::prefixed("RENDITION_")` loading;
   `validate()` for cross-field rules
 - `tests/config_test.rs` — unit tests for valid configs, missing required
   fields, invalid types; proptest round-trips for valid env var sets
@@ -31,7 +31,7 @@ Nothing else can start until this unit is complete and tested.
 - Process exits at startup — no panics at request time due to config issues
 - All `RENDITION_*` variables documented in `README.md` configuration table
 
-**Entry condition:** None  
+**Entry condition:** None
 **Exit condition:** `cargo test --lib config` passes; config module reviewed
 
 ---
@@ -50,7 +50,7 @@ for fault isolation.
 - `src/storage/circuit_breaker.rs` — `CircuitBreaker` with configurable
   threshold and cooldown; `is_open() -> bool` for health checks
 - Integration tests using `testcontainers-rs` + LocalStack S3
-- `S3Config` fields wired from `AppConfig` (Unit 1)
+- `S3Settings` fields wired from `AppConfig` (Unit 1)
 
 **Acceptance criteria:**
 
@@ -62,7 +62,7 @@ for fault isolation.
   after `cooldown`; `is_healthy()` reflects state
 - No `aws-sdk-s3` types visible outside `src/storage/s3.rs`
 
-**Entry condition:** Unit 1 complete  
+**Entry condition:** Unit 1 complete
 **Exit condition:** Integration tests pass against LocalStack; `cargo clippy` clean
 
 ---
@@ -75,12 +75,12 @@ requests bypass libvips entirely.
 **Deliverables:**
 
 - `src/cache.rs` — `TransformCache` trait; `MokaTransformCache` implementation;
-  `CacheKey = [u8; 32]`; `compute_cache_key(path, params, format) -> CacheKey`
+  `CacheKey = [u8; 32]`; `compute_cache_key(path, params) -> Option<CacheKey>`
   using SHA-256
 - `AppState` updated to include `Arc<dyn TransformCache>`
 - `serve_asset` wired: cache lookup before storage fetch; cache store after
   transform (skip on embargo)
-- Prometheus counters: `rendition_cache_hits_total`, `rendition_cache_misses_total`
+- In-process cache hit and miss counters. Unit 7 exports them through Prometheus.
 - Proptest: `compute_cache_key` is deterministic for identical inputs; distinct
   for differing inputs
 
@@ -92,7 +92,7 @@ requests bypass libvips entirely.
 - Cache key is identical regardless of URL query parameter order
 - `rendition_cache_hits_total` increments on cache hit
 
-**Entry condition:** Unit 1 complete  
+**Entry condition:** Unit 1 complete
 **Exit condition:** E2E test confirms cache hit on second request; proptest passes
 
 ---
@@ -105,22 +105,20 @@ video byte-range delivery.
 
 **Deliverables:**
 
-- `src/transform/mod.rs` — `negotiate_format(accept, has_alpha) -> ImageFormat`;
-  `ImageFormat::Auto` variant; `TransformParams` extended with `sharp`,
-  `unsharp`, `layer`, `layer_pos`, `layer_opacity`, `preset` fields
-- `src/transform/pipeline.rs` — sharpening step (`ops::sharpen`); watermark
+- `src/transform/negotiate.rs` uses Accept preferences, available codecs and source alpha to select an output format. `TransformParams` accepts sharpening, watermark and named preset options.
+- `src/transform/` — sharpening, watermark
   compositing step (`ops::composite`); `fit=smart` via `ops::smartcrop`
 - `src/api/mod.rs` — `serve_asset` extended with: preset resolution via
   `PresetStore`; `Range` header parsing; `206`/`Accept-Ranges` response
-- `src/preset/` — `PresetStore` trait; `RedisPresetStore`; `resolve_params()`
+- `src/preset/` supplies the CDN read interface and empty default store. Unit 5 adds Redis persistence.
 - `Vary: Accept` header on `fmt=auto` responses
-- Full input validation for all new parameters (FR-09)
+- Parse transform parameters and apply dimension bounds. Unit 6 completes uniform FR-09 validation on direct and preset-backed requests.
 - Proptest: pipeline output dimensions satisfy fit-mode invariants for all
   valid input combinations
 
 **Acceptance criteria:**
 
-- `fmt=auto` with `Accept: image/avif` returns AVIF; response includes
+- On an AVIF-capable host, `fmt=auto` with `Accept: image/avif` returns AVIF. The response includes
   `Vary: Accept`
 - `fit=smart` returns a crop centred on the detected subject (verified
   visually in integration test fixtures)
@@ -129,7 +127,7 @@ video byte-range delivery.
   `Content-Range` and 1024 bytes
 - Multi-range requests return `416 Range Not Satisfiable`
 
-**Entry condition:** Units 1 and 3 complete  
+**Entry condition:** Units 2 and 3 complete
 **Exit condition:** All new params covered by integration tests; proptest passes
 
 ---
@@ -142,18 +140,15 @@ CDN-path enforcement returning `HTTP 451`.
 
 **Deliverables:**
 
-- `src/embargo/mod.rs` — `EmbargoRecord`, `EmbargoStore` trait,
-  `EmbargoEnforcer` with in-process HashMap cache (configurable TTL)
-- `src/embargo/redis_store.rs` — `RedisEmbargoStore` via `fred` crate;
-  `embargo:{path}` key namespace; `EXPIREAT` TTL
+- `src/embargo/mod.rs` defines records and the store interface. `enforcer.rs` maintains a bounded read-through cache of holds and misses.
+- `src/embargo/store.rs` uses Fred and sets absolute millisecond expiry on `embargo:<path>`. Presets and audit records survive embargo expiry.
 - `src/preset/mod.rs` and `src/preset/redis_store.rs` — `PresetStore` trait
   and `RedisPresetStore` sharing the Redis connection pool
-- `src/admin/` — `admin_router()` bound to `RENDITION_ADMIN_BIND_ADDR`;
-  `AuthLayer` (OIDC JWT via `jsonwebtoken` + JWKS cache, and SHA-256 API key);
-  `embargo_handlers`, `preset_handlers`, `purge_handlers`
+- `src/admin/` supplies the authenticated embargo, preset and purge routes on `RENDITION_ADMIN_BIND_ADDR`. OIDC tokens use cached signing keys. Service keys are compared against SHA-256 digests.
 - `serve_asset` wired: `EmbargoEnforcer::check()` before every CDN request;
   `451` response; embargo results must not enter transform cache
-- Audit log entries for all embargo mutations (structured log with request ID)
+- Atomic Redis audit entry and structured log with request ID for every successful embargo mutation.
+- Authenticated purge by source or watermark path, including protection from stale writes by in-flight transforms.
 - Integration tests using `testcontainers-rs` Redis
 
 **Acceptance criteria:**
@@ -165,18 +160,16 @@ CDN-path enforcement returning `HTTP 451`.
 - `POST /admin/embargoes` on a path already embargoed returns `409 Conflict`
 - Unauthenticated `POST /admin/embargoes` returns `401`
 - JWT with wrong group returns `403`
-- Invalid OIDC config → admin API only accepts API keys (config-gated)
+- Incomplete OIDC settings fail configuration validation. When a configured issuer is temporarily unreachable, a configured service key can still authenticate.
 
-**Entry condition:** Units 1 and 3 complete  
+**Entry condition:** Units 3 and 4 integrated
 **Exit condition:** Integration tests pass; `cargo clippy` clean; audit entries verified
 
 ---
 
 ## Unit 6 — Middleware
 
-**Goal:** Harden the CDN listener with production-grade middleware: per-IP rate
-limiting, security headers, request ID injection, error response hardening,
-and full input validation on all query parameters.
+**Goal:** Apply common HTTP protections to both listeners and enforce the media-specific limits, input validation, rate limiting and cache policy on the public CDN routes.
 
 **Deliverables:**
 
@@ -190,12 +183,14 @@ and full input validation on all query parameters.
   `{"error":"internal server error"}` only; details in structured log with
   request ID)
 - `413 Payload Too Large` for requests exceeding `RENDITION_MAX_PAYLOAD_BYTES`
+- Check source and watermark size before transformation. Bound the request deadline, transform workers and waiting queue, and return 503 with `Retry-After` on overload.
+- Public asset cache controls and surrogate tags complete FR-21. Preserve `Vary: Accept` and `no-store` on blocked or unverified paths.
 - `RENDITION_RATE_LIMIT_KEY` configures IP extraction strategy
   (`peer_ip` or `x_forwarded_for`)
 
 **Acceptance criteria:**
 
-- Every response includes all six security headers
+- Both listeners include the five FR-06 security headers on success and error responses
 - Every response includes `X-Request-Id`
 - `?wid=99999` returns `400 Bad Request`
 - `?qlt=0` returns `400 Bad Request`
@@ -204,12 +199,14 @@ and full input validation on all query parameters.
 - Security baseline rules SECURITY-04, SECURITY-05, SECURITY-08, SECURITY-09
   all pass
 
-**Entry condition:** Unit 1 complete  
+**Entry condition:** Unit 1 configuration is sufficient for layer development. Integrate against the Unit 5 listeners before closing the unit.
 **Exit condition:** All middleware acceptance tests pass; security header test matrix complete
 
 ---
 
 ## Unit 7 — Observability and Operations
+
+Deliver service instrumentation, dependency probes and graceful shutdown first. Use those signals to verify the deployment, edge behavior and load targets. The release milestone also owns the remaining FR-10 native-library checks and FR-20 custom-domain verification. [Milestones and evidence](../plans/execution-plan.md#unit-7-acceptance)
 
 **Goal:** Make Rendition production-deployable: Prometheus metrics, OTEL traces,
 split health probes, graceful shutdown, Dockerfile, Kubernetes manifests,
@@ -228,8 +225,8 @@ split health probes, graceful shutdown, Dockerfile, Kubernetes manifests,
 - `k8s/` — `Deployment`, `Service` (CDN `:3000`, admin `:3001`), `HorizontalPodAutoscaler`,
   `ConfigMap` template, `ServiceMonitor` for Prometheus scraping
 - `.github/workflows/ci.yml` — `cargo test`, `cargo clippy`, `cargo audit`,
-  `cargo llvm-cov` with ≥ 80% line coverage gate, Docker build
-- `docker-compose.yml` — Redis + LocalStack for local dev
+  `cargo llvm-cov` with ≥ 80% line and branch coverage gates, Docker build
+- `docker-compose.yml` supplies Redis for local development. The storage integration suites start Redis and LocalStack through Testcontainers.
 
 **Acceptance criteria:**
 
@@ -239,8 +236,8 @@ split health probes, graceful shutdown, Dockerfile, Kubernetes manifests,
 - `GET /health/ready` returns `503` when Redis is unreachable
 - SIGTERM causes graceful drain (in-flight requests complete; new connections refused)
 - `cargo audit` reports zero high/critical CVEs
-- `cargo llvm-cov` reports ≥ 80% line coverage
+- `cargo llvm-cov` reports ≥ 80% line and branch coverage
 - `docker build` produces a working image; `docker run` starts and passes health check
 
-**Entry condition:** All units 1–6 complete  
+**Entry condition:** All units 1–6 complete
 **Exit condition:** CI pipeline green end-to-end; K8s manifests reviewed

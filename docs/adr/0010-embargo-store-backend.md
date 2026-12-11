@@ -31,17 +31,16 @@ Constraints:
 **Redis (Amazon ElastiCache, Redis OSS).**
 
 Embargo records and named presets (FR-18) are stored as JSON strings under namespaced
-keys (`embargo:{path}`, `preset:{name}`) with native `EXPIREAT` TTL for automatic
-expiry. The `fred` or `redis` Rust crate is used behind the `EmbargoStore` trait.
+keys (`embargo:<path>`, `preset:<name>`). Embargo records use absolute millisecond expiry with `SET … PXAT`. Presets persist until deleted. Fred supplies the shared Redis connection pool.
 
 Key implementation details:
 
 - ElastiCache cluster mode with at least one replica for HA.
 - The `EmbargoStore` trait (`get`, `put`, `delete`, `list_active`) remains
   backend-agnostic. `RedisEmbargoStore` is the v1 implementation.
-- A `docker-compose.yml` Redis service is provided for local development and CI.
+- A `docker-compose.yml` Redis service is provided for local development.
 - The in-process read-through cache (FR-11, 30 s TTL) absorbs CDN-path hot reads;
-  Redis is only hit on cache cold misses and all admin writes.
+  Redis is queried on cold misses, expired decisions and at a cached release time. Admin reads and writes also use Redis.
 
 DynamoDB was rejected because it couples the embargo store to AWS, reducing
 cloud portability (QA-06). PostgreSQL was rejected because its query power is
@@ -50,8 +49,8 @@ not needed in v1 and TTL management adds operational complexity.
 ## Consequences
 
 - `src/embargo/store.rs` — `RedisEmbargoStore` implements `EmbargoStore` trait.
-- `Cargo.toml` — `fred` or `redis` crate added as a dependency.
-- `docker-compose.yml` — Redis service added for local dev and CI integration tests.
+- `Cargo.toml` — `fred` provides standalone and Redis Cluster support.
+- `docker-compose.yml` — Redis service for local development. CI provisions Redis with Testcontainers.
 - Kubernetes manifests — ElastiCache endpoint referenced via `RENDITION_REDIS_URL`
   environment variable.
 - Operators not on AWS may substitute any Redis-compatible store (Upstash,

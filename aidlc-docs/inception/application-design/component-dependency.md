@@ -1,79 +1,27 @@
 # Component Dependencies
 
-## Dependency Matrix
-
-`→` means "depends on (calls / imports)"
-
-| Component | C-01 Config | C-02 Storage | C-03 Transform | C-04 Cache | C-05 Embargo | C-06 Preset | C-07 CDN API | C-08 Admin API | C-09 Middleware | C-10 Observability |
-|---|---|---|---|---|---|---|---|---|---|---|
-| **C-01 Config** | — | | | | | | | | | |
-| **C-02 Storage** | → | — | | | | | | | | |
-| **C-03 Transform** | | | — | | | | | | | |
-| **C-04 Cache** | → | | → (key only) | — | | | | | | |
-| **C-05 Embargo** | → | | | | — | | | | | |
-| **C-06 Preset** | → | | → (types) | | | — | | | | |
-| **C-07 CDN API** | → | → | → | → | → | → | — | | → | → |
-| **C-08 Admin API** | → | | | → | → | → | | — | → | → |
-| **C-09 Middleware** | → | | | | | | | | — | |
-| **C-10 Observability** | → | → (health) | | → (health) | → (health) | | | | | — |
-| **main.rs / lib.rs** | → | → | | → | → | → | → | → | → | → |
-
----
-
-## Dependency Diagram
+## Runtime dependencies through Unit 5
 
 ```mermaid
-flowchart TD
-    CFG[C-01 Config]
-    STG[C-02 Storage]
-    TRN[C-03 Transform]
-    CCH[C-04 Cache]
-    EMB[C-05 Embargo]
-    PST[C-06 Preset]
-    CDN[C-07 CDN API]
-    ADM[C-08 Admin API]
-    MDW[C-09 Middleware]
-    OBS[C-10 Observability]
-    BOOT[main / lib]
-
-    CDN --> CFG
-    CDN --> STG
-    CDN --> TRN
-    CDN --> CCH
-    CDN --> EMB
-    CDN --> PST
-    CDN --> OBS
-
-    ADM --> CFG
-    ADM --> CCH
-    ADM --> EMB
-    ADM --> PST
-    ADM --> OBS
-
-    STG --> CFG
-    CCH --> CFG
-    EMB --> CFG
-    PST --> CFG
-
-    MDW --> CFG
-
-    OBS --> CFG
-    OBS --> STG
-    OBS --> CCH
-    OBS --> EMB
-
-    BOOT --> CFG
-    BOOT --> STG
-    BOOT --> CCH
-    BOOT --> EMB
-    BOOT --> PST
-    BOOT --> CDN
-    BOOT --> ADM
-    BOOT --> MDW
-    BOOT --> OBS
+flowchart LR
+    Bootstrap["Validated configuration and router construction"] --> Public["CDN handler"]
+    Bootstrap --> Admin["Authenticated admin router"]
+    Public --> Enforcer["Embargo decision cache"]
+    Admin -->|invalidate| Enforcer
+    Enforcer --> Holds["Embargo store"]
+    Admin -->|write and audit| Holds
+    Public -->|resolve| Presets["Preset store"]
+    Admin -->|manage| Presets
+    Holds --> Pool["Shared Redis pool"]
+    Presets --> Pool
+    Public --> Cache["Transform cache"]
+    Admin -->|purge| Cache
+    Public --> Storage["Local or S3 storage"]
+    Public --> Pipeline["Transform pipeline"]
+    Public --> Metrics["In-process counters"]
 ```
 
----
+Unit 6 wraps the listener routers. Unit 7 connects metrics, probes and traces to their operational consumers. [Dependency and delivery plan](unit-of-work-dependency.md)
 
 ## Communication Patterns
 
@@ -105,32 +53,9 @@ There are no message queues, channels, or RPCs between components at runtime.
 
 ---
 
-## Data Flow — CDN Request
+## Data flow on a CDN request
 
-```mermaid
-sequenceDiagram
-    participant R as serve_asset
-    participant P as PresetStore
-    participant E as EmbargoEnforcer
-    participant K as Cache
-    participant S as StorageBackend
-    participant T as Transform
-
-    R->>P: get(preset_name)?
-    P-->>R: NamedPreset or None
-    R->>E: check(asset_path)
-    E-->>R: None (proceed) or EmbargoRecord (→ 451)
-    R->>K: get(cache_key)
-    K-->>R: CachedResponse (hit) or None (miss)
-    R->>S: get(path)
-    S-->>R: Asset bytes
-    R->>T: apply(bytes, params, format) [spawn_blocking]
-    T-->>R: (output_bytes, content_type)
-    R->>K: put(cache_key, response)
-    R-->>R: set headers, return response
-```
-
----
+The request first checks the source embargo. Video goes to the storage streaming adapter. Images resolve any preset and check any visible watermark before looking in the transform cache. A cache miss reads the needed assets, runs the transform, and conditionally publishes the result. [CDN request diagram](../../../docs/architecture.md#public-request-lifecycle)
 
 ## Coupling Constraints
 
@@ -141,12 +66,11 @@ the hexagonal architecture principle (ADR-0004):
    that crosses the storage boundary.
 2. **No libvips types outside `src/transform/`** — callers see only `Vec<u8>`
    and `&'static str`.
-3. **No Redis types outside `src/embargo/redis_store.rs` and
+3. **No Redis types outside `src/embargo/store.rs` and
    `src/preset/redis_store.rs`** — callers interact via `EmbargoStore` and
    `PresetStore` traits.
 4. **No `prometheus` imports outside `src/observability/`** — other components
    call `Metrics::record_*()` methods.
-5. **`AppConfig` is read-only after startup** — wrapped in `Arc<AppConfig>`,
-   never mutated.
+5. **`AppConfig` is read-only after startup** — validated once and its settings passed to the routers.
 6. **Admin components must not be imported by CDN-path components** — admin
    code lives only in `src/admin/`; CDN code must not depend on it.

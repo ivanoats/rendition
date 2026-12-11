@@ -14,7 +14,7 @@ acceptance test type.
 | FR-02: Fail-fast on missing required vars | `AppConfig::validate()` | Unit |
 | FR-02: Fail-fast on invalid var values | `envy` + `validate()` | Unit |
 | FR-02: S3 fields required only when `RENDITION_STORAGE_BACKEND=s3` | `validate()` cross-field | Unit |
-| FR-02: OIDC fields validated when OIDC is configured | `OidcConfig::validate()` | Unit |
+| FR-02: OIDC fields validated when OIDC is configured | `AppConfig::validate()` | Unit |
 | NFR-02 (PBT): Valid env var sets always produce valid `AppConfig` | `AppConfig` | Proptest |
 | NFR-02 (PBT): Invalid sets always fail with typed error | `AppConfig::load()` | Proptest |
 
@@ -26,12 +26,12 @@ acceptance test type.
 |---|---|---|
 | FR-01: `S3Storage::get` fetches bytes from S3 | `S3Storage` | Integration (LocalStack) |
 | FR-01: `S3Storage::exists` uses `HeadObject` (no body) | `S3Storage` | Integration |
-| FR-01: S3 endpoint configurable for MinIO / R2 | `S3Config::endpoint` | Integration |
+| FR-01: S3 endpoint configurable for MinIO / R2 | `S3Settings::s3_endpoint` | Integration |
 | FR-01: No AWS SDK types outside `src/storage/s3.rs` | Module boundary | Compile-time |
 | FR-10: Replace `todo!()` panics with typed errors | `S3Storage` | Unit |
-| QA-04 (reliability): Circuit breaker opens after threshold errors | `CircuitBreaker` | Unit |
-| QA-04: Circuit breaker auto-closes after cooldown | `CircuitBreaker` | Unit |
-| QA-04: `is_healthy()` reflects circuit state | `CircuitBreaker` | Unit |
+| QA-02 (reliability): Circuit breaker opens after threshold errors | `CircuitBreaker` | Unit |
+| QA-02: Circuit breaker auto-closes after cooldown | `CircuitBreaker` | Unit |
+| QA-02: `is_healthy()` reflects circuit state | `CircuitBreaker` | Unit |
 | NFR-06: `StorageBackend` trait unchanged by S3 impl | Trait boundary | Compile-time |
 
 ---
@@ -59,7 +59,7 @@ acceptance test type.
 |---|---|---|
 | FR-15: `fmt=auto` selects best format from `Accept` header | `negotiate_format()` | Unit |
 | FR-15: `Vary: Accept` set on `fmt=auto` responses | `serve_asset` | Integration |
-| FR-15: Preference order AVIF → WebP → JPEG | `negotiate_format()` | Unit |
+| FR-15: Accept quality, codec availability and source alpha select the output | `negotiate_format()` | Unit |
 | FR-16: `sharp=1` applies default unsharp mask | `apply_blocking` sharpen step | Integration |
 | FR-16: `unsharp=r,s,a,t` applies full unsharp mask | `apply_blocking` | Integration |
 | FR-16: Sharpening applied after resize, before encode | Pipeline order | Unit |
@@ -70,10 +70,10 @@ acceptance test type.
 | FR-18: Explicit URL params override preset defaults | `resolve_params()` | Unit |
 | FR-19: `fit=smart` uses libvips `smartcrop` | `apply_blocking` resize step | Integration |
 | FR-22: `Range: bytes=start-end` returns `206 Partial Content` | `serve_asset` | Integration |
-| FR-22: `Accept-Ranges: bytes` on all asset responses | `serve_asset` | Integration |
+| FR-22: `Accept-Ranges: bytes` on successful image and video responses | `serve_asset` | Integration |
 | FR-22: Multi-range request returns `416` | `serve_asset` | Unit |
 | FR-22: `S3Storage::get_range` uses S3 native range fetch | `S3Storage` | Integration |
-| FR-09: Validation of all new params | `TransformParams::validate()` | Unit + proptest |
+| FR-09: Transform-specific validation, with uniform input checks assigned to Unit 6 | `TransformParams::validate()` | Unit + proptest |
 | NFR-02 (PBT): Output dimensions satisfy fit-mode invariants | `apply_blocking` | Proptest |
 | NFR-02 (PBT): `fmt=auto` always produces a valid format | `negotiate_format` | Proptest |
 
@@ -99,7 +99,7 @@ acceptance test type.
 | FR-13: API key SHA-256 comparison | `AuthLayer` | Unit |
 | FR-13: Unauthenticated request returns `401` | `AuthLayer` | Integration |
 | FR-13: Wrong group returns `403` | `AuthLayer` | Integration |
-| FR-13: Admin API on `127.0.0.1:3001` only | `admin_router` binding | Integration |
+| FR-13: Separate internal listener, default `127.0.0.1:3001` | `admin_router` binding | Integration |
 | FR-14: CDN path checks embargo before any storage I/O | `serve_asset` | Integration |
 | FR-14: Active embargo returns `451` with generic body | `serve_asset` | Integration |
 | FR-14: `embargo_until` not in `451` response body | `serve_asset` | Integration |
@@ -108,7 +108,7 @@ acceptance test type.
 | FR-18: `GET /admin/presets` lists presets | `list_presets` handler | Integration |
 | FR-18: `PUT /admin/presets/{name}` updates preset | `update_preset` handler | Integration |
 | FR-18: `DELETE /admin/presets/{name}` removes preset | `delete_preset` handler | Integration |
-| FR-14 (audit): Embargo mutations logged with request ID | Structured log | Integration |
+| FR-14 (audit): Embargo mutations include actor and request ID | Redis audit stream and structured log | Integration including an audit-write failure |
 | NFR-03 (SECURITY-07): API keys stored as SHA-256 hashes only | `AppConfig` + `AuthLayer` | Code review |
 
 ---
@@ -117,7 +117,13 @@ acceptance test type.
 
 | Requirement | Component | Test type |
 |---|---|---|
-| FR-04: `413` for requests exceeding `RENDITION_MAX_PAYLOAD_BYTES` | `RequestBodyLimitLayer` | Integration |
+| FR-21: Surrogate keys on public media responses | Origin response headers | Integration across hits, misses and ranges |
+| FR-21: Configurable public cache control. Preserve no-store denials. | Origin response headers | Integration on success, 451 and 503 |
+| FR-21: Preserve Unit 4's `Vary: Accept` behavior | Response middleware | Regression |
+| FR-04: `413` for requests exceeding `RENDITION_MAX_PAYLOAD_BYTES` | Both listener routers | Boundary and streamed-body integration |
+| QA-04: Reject oversized source images and watermarks before libvips | Storage reads and transform dispatch | Boundary tests on both adapters |
+| QA-01 / QA-06: Bounded transform workers and queue, with 503 and `Retry-After` when full | Transform dispatch | Concurrent hits and misses |
+| QA-02: Enforce total request timeout | HTTP middleware | Slow dependency and slow transform tests |
 | FR-05: Per-IP rate limiting on `/cdn/*` | `GovernorLayer` | Integration |
 | FR-05: `429` + `Retry-After` on breach | `GovernorLayer` | Integration |
 | FR-05: Rate limit params configurable | `AppConfig` + middleware wiring | Unit |
@@ -152,31 +158,25 @@ acceptance test type.
 | NFR-05: `rendition_transform_duration_seconds` histogram | `Metrics` | Integration |
 | NFR-05: `rendition_embargo_rejections_total` counter | `Metrics` | Integration |
 | NFR-05: `rendition_storage_errors_total` counter | `Metrics` | Integration |
-| NFR-05: `rendition_circuit_breaker_open` gauge | `Metrics` | Integration |
-| QA-02 (observability): OTLP traces exported per request | `init_otel` + `TraceLayer` | Integration |
-| QA-03 (health): `GET /health/live` always `200` | `liveness_handler` | Integration |
-| QA-03: `GET /health/ready` returns `503` when S3 CB open | `readiness_handler` | Integration |
-| QA-03: `GET /health/ready` returns `503` when Redis down | `readiness_handler` | Integration |
-| QA-05 (graceful shutdown): SIGTERM drains in-flight requests | `main` + `CancellationToken` | Integration |
+| QA-03: `rendition_circuit_breaker_state{backend}` gauge for closed, open and half-open | `Metrics` | Integration |
+| QA-03 (observability): OTLP traces exported per request | `init_otel` + `TraceLayer` | Integration |
+| QA-02 (reliability): `GET /health/live` always `200` | `liveness_handler` | Integration |
+| QA-02: `GET /health/ready` returns `503` when S3 CB open | `readiness_handler` | Integration |
+| QA-02: `GET /health/ready` returns `503` when Redis down | `readiness_handler` | Integration |
+| QA-05 (deployability): SIGTERM drains in-flight requests | `main` + `CancellationToken` | Integration |
 | FR-20: `RENDITION_PUBLIC_BASE_URL` used in API responses | `AppConfig` + preset list | Unit |
-| FR-21: `Surrogate-Key: asset:{path}` on CDN responses | `serve_asset` | Integration |
-| FR-21: `Cache-Control` value configurable | `AppConfig` + `serve_asset` | Unit |
-| FR-21: `Vary: Accept` on `fmt=auto` responses | `serve_asset` | Integration |
+| FR-10: Document and enforce the minimum native libvips and verify WebP encoding | Build, README and release image | CI build and codec test |
+| NFR-04 / QA-04: Cache-hit, transform and embargo-check latency targets | Release load tests | Representative workload and reported percentiles |
+| NFR-06: Verify adapter boundaries and portable build | Library and release image | Build and architecture review |
 | NFR-01: ≥ 80% line/branch coverage | `cargo llvm-cov` | CI gate |
 | NFR-07: `cargo-audit` zero high/critical CVEs | `cargo-audit` | CI gate |
 | NFR-07: `Cargo.lock` committed | Repository | Convention |
-| QA-06 (portability): Dockerfile multi-stage build | `Dockerfile` | CI (docker build) |
-| QA-06: K8s `Deployment` + `Service` + `HPA` manifests | `k8s/` | Review |
-| QA-06: `docker-compose.yml` for local dev (Redis + LocalStack) | `docker-compose.yml` | Manual |
+| QA-05 (deployability): Dockerfile multi-stage build | `Dockerfile` | CI (docker build) |
+| QA-05: K8s `Deployment` + `Service` + `HPA` manifests | `k8s/` | Review |
+| QA-08: Local Redis via Compose and isolated Redis/LocalStack via Testcontainers | Development and CI | Integration |
 
 ---
 
-## Requirements Coverage Summary
+## Reading the coverage map
 
-| Range | Count | All assigned |
-|---|---|---|
-| FR-01 to FR-22 | 22 functional requirements | Yes |
-| NFR-01 to NFR-07 | 7 non-functional requirements | Yes |
-| QA-02 to QA-06 | 5 quality attributes (ops-relevant) | Yes |
-| Security baseline (SECURITY-04, 05, 07, 08, 09) | 5 key rules | Yes |
-| PBT rules (NFR-02) | Config, cache key, pipeline invariants, param validation | Yes |
+Rows assign delivery and verification work. Passing status is recorded in the [tracker](../../aidlc-state.md). For the remaining units, release evidence includes HTTP response tests in Unit 6 and measured coverage, latency, audit results and deployment behavior in Unit 7. The [requirements](../requirements/requirements.md#quality-attributes) define QA-01 through QA-09.
