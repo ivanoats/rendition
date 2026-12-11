@@ -3,7 +3,7 @@
 ## Project Information
 - **Project Type**: Brownfield
 - **Start Date**: 2026-04-09T00:00:00Z
-- **Current Stage**: CONSTRUCTION - Per-Unit Loop (Unit 3: Transform Cache — COMPLETED; Unit 2: S3 Storage Backend — PENDING)
+- **Current Stage**: CONSTRUCTION - Units 1–3 complete. Unit 4 (Transform Pipeline Enhancements) is next.
 
 ## Workspace State
 - **Existing Code**: Yes
@@ -82,4 +82,3 @@
 - [ ] Unit 5 - Embargo + Admin API - PENDING
 - [ ] Unit 6 - Middleware - PENDING
 - [ ] Unit 7 - Observability & Ops - PENDING
-- [ ] Units Generation - PENDING
