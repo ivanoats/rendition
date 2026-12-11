@@ -17,6 +17,8 @@
 //! | `fmt`     | Output format: `auto` · `webp` · `avif` · `jpeg` · `png`  | original    |
 //! | `qlt`     | Quality 1–100 (lossy formats)                             | `85`        |
 //! | `crop`    | Pre-resize crop region `x,y,w,h`                          | none        |
+//! | `sharp`   | Apply the default unsharp mask with `1`                    | off         |
+//! | `unsharp` | Unsharp mask `radius,sigma,amount,threshold`               | none        |
 //!
 //! ## Caching
 //!

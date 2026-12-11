@@ -42,7 +42,7 @@ C4Context
 - Enforce asset embargoes before any storage I/O; return `HTTP 451` for blocked assets
 - Check the in-process LRU transform cache before invoking libvips
 - Retrieve original assets from a pluggable storage backend (S3 or local)
-- Apply a sequential image transform pipeline (crop → resize → sharpen → watermark → rotate → flip → encode)
+- Apply a sequential image transform pipeline (crop → resize → watermark → rotate → flip → sharpen → encode)
 - Serve the best format the client supports when `fmt=auto` is requested (`Vary: Accept`)
 - Set `Surrogate-Key` and `Cache-Control` headers so the CDN edge can cache and purge efficiently
 - Expose an authenticated admin API for embargo and preset management
@@ -67,7 +67,7 @@ C4Container
         Container(metrics, "Metrics Endpoint", "Rust · prometheus crate", "GET /metrics — Prometheus text format. Cache hits/misses, request latency histograms, storage errors, embargo rejections.")
         Container(embargo, "Embargo Enforcer", "Rust · src/embargo/", "Checks active embargo records for the requested asset path. In-process HashMap cache (10 s TTL) in front of the embargo store.")
         Container(cache, "Transform Cache", "Rust · moka · src/cache.rs", "Thread-safe LRU cache keyed on SHA-256(path + params). Bounded by RENDITION_CACHE_MAX_ENTRIES (default 1 000). TTL per entry.")
-        Container(pipeline, "Transform Pipeline", "Rust · libvips 8.x · src/transform/", "Decodes source bytes. Applies crop, resize, sharpen, watermark, rotate, flip in sequence. Encodes to target format. fmt=auto resolves via Accept header.")
+        Container(pipeline, "Transform Pipeline", "Rust · libvips 8.x · src/transform/", "Decodes source bytes. Applies crop, resize, watermark, rotate, flip, and sharpen in sequence. Encodes to target format. fmt=auto resolves via Accept header.")
         Container(storage_adapters, "Storage Adapters", "Rust · trait StorageBackend · src/storage/", "LocalStorage and S3Storage. S3Storage includes a circuit breaker (configurable threshold/cooldown). Chosen at startup via config.")
         Container(preset, "Preset Store", "Rust · src/preset/ · Redis", "Named transform presets. RedisPresetStore shares the ElastiCache connection pool with EmbargoStore.")
         Container(config, "Config Module", "Rust · src/config.rs · envy", "Reads all RENDITION_* env vars at startup via envy (ADR-0014). Validates required fields. Typed AppConfig injected into AppState.")
@@ -155,9 +155,9 @@ C4Component
         Component(s3_storage, "storage::S3Storage", "StorageBackend impl", "aws-sdk-s3 GetObject / HeadObject. Circuit breaker (configurable threshold / cooldown). Credential chain: instance profile → env vars → shared config.")
         Component(circuit_breaker, "storage::CircuitBreaker", "pub struct", "Tracks consecutive S3 errors. Opens after threshold; auto-closes after cooldown. /health/ready reflects open state.")
 
-        Component(transform_params, "transform::TransformParams", "pub struct · Deserialize", "wid, hei, fit, fmt (including Auto variant), qlt, crop, rotate, flip, sharpening sigma, watermark path + opacity. All Option<T>.")
+        Component(transform_params, "transform::TransformParams", "pub struct · Deserialize", "wid, hei, fit, fmt (including Auto variant), qlt, crop, rotate, flip, sharp and unsharp mask settings, watermark path + opacity. All Option<T>.")
         Component(apply_fn, "transform::apply()", "pub async fn", "Resolves fmt=auto to concrete format via negotiate_format(). Wraps apply_blocking in spawn_blocking.")
-        Component(apply_blocking, "transform::apply_blocking()", "fn", "Pipeline: decode → crop → resize → sharpen → watermark → rotate → flip → encode. Returns (Vec<u8>, &'static str content_type).")
+        Component(apply_blocking, "transform::apply_blocking()", "fn", "Pipeline: decode → crop → resize → watermark → rotate → flip → sharpen → encode. Returns (Vec<u8>, &'static str content_type).")
 
         Component(health_handlers, "health_check / readiness_check", "async fn", "GET /health/live → 200 always. GET /health/ready → checks storage reachability and circuit breaker state.")
         Component(metrics_handler, "metrics::handler", "async fn", "Renders Prometheus text from global registry. rendition_cache_hits_total, rendition_cache_misses_total, rendition_transform_duration_seconds, rendition_embargo_rejections_total, rendition_storage_errors_total.")
@@ -315,17 +315,13 @@ flowchart LR
     CROP -- no --> E{wid or hei\nset?}
     D --> E
     E -- yes --> F{fit mode}
-    E -- no --> SHARP
+    E -- no --> WM
     F -- constrain\ndefault --> F1[ops::resize\nscale = min ratio]
     F -- crop --> F2[ops::resize max ratio\n+ extract_area center]
     F -- stretch\nfill --> F3[ops::resize\nindependent hscale/vscale]
-    F1 --> SHARP
-    F2 --> SHARP
-    F3 --> SHARP
-    SHARP{sharpening\nparam set?}
-    SHARP -- yes --> SH[ops::sharpen\nsigma]
-    SHARP -- no --> WM
-    SH --> WM
+    F1 --> WM
+    F2 --> WM
+    F3 --> WM
     WM{watermark\nparam set?}
     WM -- yes --> WMO[composite overlay\nwatermark + opacity]
     WM -- no --> G
@@ -335,8 +331,11 @@ flowchart LR
     G -- none --> I{flip\nparam set?}
     H --> I
     I -- h/v/hv --> J[ops::flip]
-    I -- none --> K{resolved\nformat}
-    J --> K
+    I -- none --> SHARP{sharpening enabled?}
+    J --> SHARP
+    SHARP -- yes --> SH[Apply unsharp mask]
+    SHARP -- no --> K{resolved\nformat}
+    SH --> K
     K -- AVIF --> M[heifsave_buffer\nAV1 + quality]
     K -- WebP --> L[webpsave_buffer\nwith quality]
     K -- PNG --> N[pngsave_buffer\nlossless]

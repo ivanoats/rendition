@@ -5,7 +5,9 @@
 //! memory-efficient processing of large images.
 
 mod negotiate;
+mod sharpen;
 pub(crate) use negotiate::{negotiate_format, AutoFormats};
+pub use sharpen::UnsharpMask;
 
 use anyhow::{anyhow, Context};
 #[cfg(test)]
@@ -42,9 +44,20 @@ pub struct TransformParams {
     pub rotate: Option<i32>,
     /// Flip axis: `h` (horizontal mirror), `v` (vertical mirror), `hv` (both).
     pub flip: Option<String>,
+    /// Apply the default unsharp mask with `sharp=1`.
+    #[serde(default, deserialize_with = "sharpen::deserialize_switch")]
+    pub sharp: bool,
+    /// Explicit radius, sigma, amount and threshold take precedence over the preset.
+    pub unsharp: Option<UnsharpMask>,
 }
 
 impl TransformParams {
+    fn sharpening(&self) -> Option<UnsharpMask> {
+        self.unsharp
+            .or_else(|| self.sharp.then(UnsharpMask::default))
+            .filter(UnsharpMask::is_active)
+    }
+
     /// Stable, canonical byte representation used for cache key derivation.
     ///
     /// All fields are serialised in **alphabetical order** using a dedicated
@@ -68,6 +81,8 @@ impl TransformParams {
             hei: Option<u32>,
             qlt: Option<u8>,
             rotate: Option<i32>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            unsharp: Option<UnsharpMask>,
             wid: Option<u32>,
         }
 
@@ -79,6 +94,7 @@ impl TransformParams {
             hei: self.hei,
             qlt: self.qlt,
             rotate: self.rotate,
+            unsharp: self.sharpening(),
             wid: self.wid,
         })
         .ok()
@@ -226,6 +242,10 @@ fn apply_blocking(
     let image = apply_resize(image, &params)?;
     let image = apply_rotation(image, &params)?;
     let image = apply_flip(image, &params)?;
+    let image = match params.sharpening() {
+        Some(mask) => mask.apply(image).context("unsharp mask failed")?,
+        None => image,
+    };
     let (data, content_type) = encode(image, &params, original_content_type)?;
     Ok(TransformedImage {
         data,
@@ -485,6 +505,7 @@ mod tests {
             crop: Some("10,20,100,200".to_string()),
             rotate: Some(90),
             flip: Some("h".to_string()),
+            ..Default::default()
         };
         assert_eq!(p.wid, Some(800));
         assert_eq!(p.hei, Some(600));

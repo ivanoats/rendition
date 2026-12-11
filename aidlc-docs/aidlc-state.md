@@ -80,7 +80,8 @@
   - **Artifacts**: aidlc-docs/construction/transform-cache/
 - [ ] Unit 4 - Transform Pipeline Enhancements - IN PROGRESS
   - [x] FR-15 - Automatic format negotiation with `fmt=auto`, per-format caching, and `Vary: Accept`.
-  - [ ] Sharpening, watermark compositing, preset resolution, smart crop, and HTTP byte-range delivery.
+  - [x] FR-16 - Final-output sharpening with `sharp=1` and `unsharp=radius,sigma,amount,threshold`.
+  - [ ] Watermark compositing, preset resolution, smart crop, and HTTP byte-range delivery.
 - [ ] Unit 5 - Embargo + Admin API - PENDING
 - [ ] Unit 6 - Middleware - PENDING
 - [ ] Unit 7 - Observability & Ops - PENDING

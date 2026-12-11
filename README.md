@@ -179,8 +179,17 @@ and misses.
 
 | Parameter | Values | Description |
 |---|---|---|
-| `sharp` | `1` | Apply default unsharp mask (equivalent to Scene7 `op_sharpen=1`) |
-| `unsharp` | `radius,sigma,amount,threshold` | Full unsharp mask control |
+| `sharp` | `0` or `1` | Enable the default mask with `sharp=1`, equivalent to `unsharp=0,0.5,3,2`. Defaults to off. |
+| `unsharp` | `radius,sigma,amount,threshold` | Apply a custom mask. Takes precedence when both parameters are present. |
+
+For example, `/cdn/photo.jpg?wid=800&unsharp=3,1.5,1,2` sharpens the
+resized image immediately before encoding. Radius is a whole number from 1 to
+100 output pixels on either side of the pixel being sharpened. A radius of 0 lets libvips choose
+the kernel size. Sigma controls the Gaussian blur width in pixels (0.000001–10).
+Threshold is the minimum contrast in CIELAB lightness units. Amount controls
+how strongly contrast above that threshold is amplified. Both accept values
+from 0 to 1,000,000. An amount of 0 disables sharpening.
+The alpha channel is preserved. Invalid settings return HTTP 400.
 
 ### Watermark / compositing
 
