@@ -137,3 +137,87 @@ async fn cdn_rotate_90_swaps_dimensions() {
     assert_eq!(rot_w, orig_h, "rotated width should equal original height");
     assert_eq!(rot_h, orig_w, "rotated height should equal original width");
 }
+
+#[tokio::test]
+async fn public_listener_enforces_declared_and_streamed_request_sizes() {
+    use axum::{
+        body::Body,
+        http::{header, Request},
+    };
+    use bytes::Bytes;
+    use futures_util::stream;
+    use std::convert::Infallible;
+    use tower::Service;
+
+    let app = rendition::build_app(&AppConfig {
+        max_payload_bytes: 1024,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let chunks = |second| {
+        Body::from_stream(stream::iter([
+            Ok::<_, Infallible>(Bytes::from(vec![0; 512])),
+            Ok(Bytes::from(vec![0; second])),
+        ]))
+    };
+    for (path, declared, body, expected) in [
+        (
+            "/health",
+            Some("1025"),
+            Body::empty(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+        ("/health", None, chunks(512), StatusCode::OK),
+        ("/health", None, chunks(513), StatusCode::PAYLOAD_TOO_LARGE),
+        ("/missing", None, chunks(513), StatusCode::PAYLOAD_TOO_LARGE),
+        (
+            "/cdn/missing.jpg",
+            None,
+            Body::from(vec![0; 1025]),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+    ] {
+        let mut req = Request::get(path);
+        if let Some(len) = declared {
+            req = req.header(header::CONTENT_LENGTH, len);
+        }
+        let response = app
+            .clone()
+            .as_service()
+            .call(req.body(body).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected, "{path}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_chunked_uploads_have_one_body_read_deadline() {
+    use axum::{
+        body::Body,
+        http::{header, Request},
+    };
+    use bytes::Bytes;
+    use futures_util::{stream, StreamExt};
+    use std::{convert::Infallible, time::Duration};
+    use tower::Service;
+
+    let mut app = rendition::build_app(&AppConfig {
+        request_timeout_ms: 50,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    // Every chunk arrives before 50 ms, but the entire upload takes longer.
+    let chunks = stream::iter(0..4).then(|_| async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        Ok::<_, Infallible>(Bytes::from_static(b"x"))
+    });
+    let request = Request::get("/health")
+        .body(Body::from_stream(chunks))
+        .unwrap();
+    let response = app.as_service().call(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+}

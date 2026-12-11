@@ -9,6 +9,7 @@ pub mod cache;
 pub mod config;
 pub mod embargo;
 pub mod metrics;
+mod middleware;
 pub mod preset;
 pub mod storage;
 pub mod transform;
@@ -129,6 +130,10 @@ async fn build_routers_with_presets(
             wire_router(storage, config, presets, embargo, info_link, cache)
         }
     };
+    use middleware::{check_body_length, limit_body_reads, Listener};
+    let router = limit_body_reads(router, config, Listener::Cdn);
+    let router =
+        check_body_length(router, config.max_payload_bytes).layer(TraceLayer::new_for_http());
     Ok((router, admin))
 }
 
@@ -155,7 +160,6 @@ where
     Router::new()
         .route("/health", get(health_check))
         .merge(api::router(state))
-        .layer(TraceLayer::new_for_http())
 }
 
 async fn health_check() -> Json<Value> {

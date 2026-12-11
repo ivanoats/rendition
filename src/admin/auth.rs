@@ -62,15 +62,10 @@ impl Auth {
 
 pub(super) async fn authorize(
     State(auth): State<Arc<Auth>>,
+    axum::Extension(request_id): axum::Extension<Uuid>,
     mut request: Request,
     next: Next,
 ) -> Response {
-    let request_id = request
-        .headers()
-        .get("x-request-id")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| Uuid::parse_str(v).ok())
-        .unwrap_or_else(Uuid::new_v4);
     let mut headers = request.headers().get_all(header::AUTHORIZATION).iter();
     let bearer = headers
         .next()
@@ -86,7 +81,7 @@ pub(super) async fn authorize(
         Some((_, token)) => auth.identify(token).await,
         None => Err(AuthError::Unauthorized),
     };
-    let mut response = match identity {
+    match identity {
         Ok(actor) => {
             request
                 .extensions_mut()
@@ -110,7 +105,18 @@ pub(super) async fn authorize(
                 status = response.status().as_u16(), "admin access denied");
             response
         }
-    };
+    }
+}
+
+pub(super) async fn correlate(mut request: Request, next: Next) -> Response {
+    let request_id = request
+        .headers()
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| Uuid::parse_str(v).ok())
+        .unwrap_or_else(Uuid::new_v4);
+    request.extensions_mut().insert(request_id);
+    let mut response = next.run(request).await;
     response.headers_mut().insert(
         "x-request-id",
         HeaderValue::from_str(&request_id.to_string()).expect("UUID is ASCII"),

@@ -37,7 +37,7 @@ pub(crate) async fn router(
     cache: Arc<crate::cache::MokaTransformCache>,
 ) -> anyhow::Result<Router> {
     let auth = Arc::new(auth::Auth::new(config).await?);
-    Ok(Router::new()
+    let router = Router::new()
         .route("/admin/embargoes", get(list).post(create))
         .route(
             "/admin/embargoes/*path",
@@ -45,8 +45,12 @@ pub(crate) async fn router(
         )
         .with_state(AdminState { store, enforcer })
         .merge(presets::router(preset_store))
-        .merge(purge::router(cache))
-        .route_layer(middleware::from_fn_with_state(auth, auth::authorize)))
+        .merge(purge::router(cache));
+    use crate::middleware::{check_body_length, limit_body_reads, Listener};
+    let router = limit_body_reads(router, config, Listener::Admin)
+        .route_layer(middleware::from_fn_with_state(auth, auth::authorize));
+    Ok(check_body_length(router, config.max_payload_bytes)
+        .layer(middleware::from_fn(auth::correlate)))
 }
 
 #[derive(Deserialize)]

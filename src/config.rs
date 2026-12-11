@@ -76,6 +76,10 @@ pub struct AppConfig {
     #[serde(default = "default_max_payload_bytes")]
     pub max_payload_bytes: u64,
 
+    /// Time budget for reading an inbound body in milliseconds. Default: 30000.
+    #[serde(default = "default_request_timeout_ms")]
+    pub request_timeout_ms: u64,
+
     /// Maximum width or height in a transform request, in pixels.
     #[serde(default = "default_max_dimension")]
     pub max_dimension: u32,
@@ -329,6 +333,7 @@ impl Default for AppConfig {
             cache_max_entries: default_cache_max_entries(),
             cache_ttl_seconds: default_cache_ttl_seconds(),
             max_payload_bytes: default_max_payload_bytes(),
+            request_timeout_ms: default_request_timeout_ms(),
             max_dimension: default_max_dimension(),
             rate_limit_rps: default_rate_limit_rps(),
             rate_limit_burst: default_rate_limit_burst(),
@@ -372,6 +377,10 @@ fn default_cache_ttl_seconds() -> u64 {
 
 pub(crate) fn default_max_dimension() -> u32 {
     8192
+}
+
+fn default_request_timeout_ms() -> u64 {
+    30_000
 }
 
 fn default_max_payload_bytes() -> u64 {
@@ -553,6 +562,11 @@ impl AppConfig {
         }
 
         // Payload limit must be at least 1 KiB to allow a real request body.
+        if self.request_timeout_ms == 0 {
+            return Err(ConfigError::Validation(
+                "RENDITION_REQUEST_TIMEOUT_MS must be positive".into(),
+            ));
+        }
         if self.max_payload_bytes < 1024 {
             return Err(ConfigError::Validation(
                 "RENDITION_MAX_PAYLOAD_BYTES must be >= 1024".into(),
@@ -638,6 +652,7 @@ impl fmt::Debug for AppConfig {
             .field("cache_max_entries", &self.cache_max_entries)
             .field("cache_ttl_seconds", &self.cache_ttl_seconds)
             .field("max_payload_bytes", &self.max_payload_bytes)
+            .field("request_timeout_ms", &self.request_timeout_ms)
             .field("max_dimension", &self.max_dimension)
             .field("rate_limit_rps", &self.rate_limit_rps)
             .field("rate_limit_burst", &self.rate_limit_burst)

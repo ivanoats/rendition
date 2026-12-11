@@ -62,6 +62,7 @@ fn loads_with_only_required_defaults() {
         assert_eq!(cfg.cache_max_entries, 1000);
         assert_eq!(cfg.cache_ttl_seconds, 3600);
         assert_eq!(cfg.max_payload_bytes, 50 * 1024 * 1024);
+        assert_eq!(cfg.request_timeout_ms, 30_000);
         assert_eq!(cfg.max_dimension, 8192);
         assert_eq!(cfg.rate_limit_rps, 100);
         assert_eq!(cfg.rate_limit_burst, 200);
@@ -367,6 +368,7 @@ proptest! {
         cache_max in 1u64..10_000u64,
         cache_ttl in 1u64..100_000u64,
         payload in 1024u64..(100 * 1024 * 1024),
+        request_timeout in 1u64..60_000,
         rps in 1u32..10_000u32,
         burst_extra in 0u32..10_000u32,
     ) {
@@ -376,6 +378,7 @@ proptest! {
                 ("RENDITION_CACHE_MAX_ENTRIES", &cache_max.to_string()),
                 ("RENDITION_CACHE_TTL_SECONDS", &cache_ttl.to_string()),
                 ("RENDITION_MAX_PAYLOAD_BYTES", &payload.to_string()),
+                ("RENDITION_REQUEST_TIMEOUT_MS", &request_timeout.to_string()),
                 ("RENDITION_RATE_LIMIT_RPS", &rps.to_string()),
                 ("RENDITION_RATE_LIMIT_BURST", &burst.to_string()),
             ],
@@ -385,6 +388,7 @@ proptest! {
         prop_assert_eq!(cfg.cache_max_entries, cache_max);
         prop_assert_eq!(cfg.cache_ttl_seconds, cache_ttl);
         prop_assert_eq!(cfg.max_payload_bytes, payload);
+        prop_assert_eq!(cfg.request_timeout_ms, request_timeout);
         prop_assert_eq!(cfg.rate_limit_rps, rps);
         prop_assert_eq!(cfg.rate_limit_burst, burst);
     }
