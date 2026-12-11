@@ -139,28 +139,34 @@ mod tests {
     use super::*;
     use futures_util::{pin_mut, TryStreamExt};
 
-    #[tokio::test]
-    async fn bounded_input_checks_reported_and_streamed_sizes() {
-        use super::super::StorageError;
+    use proptest::prelude::*;
 
-        let mut reader = io::Cursor::new(b"0123456789");
-        assert_eq!(
-            read_bounded(&mut reader, Some(10), 4).await,
-            Err(StorageError::TooLarge)
-        );
-        assert_eq!(reader.position(), 0);
-        for reported in [None, Some(2)] {
-            reader.set_position(0);
-            assert_eq!(
-                read_bounded(&mut reader, reported, 4).await,
-                Err(StorageError::TooLarge)
-            );
-            assert_eq!(reader.position(), 5);
+    proptest! {
+        #[test]
+        fn bounded_input_checks_reported_and_streamed_sizes(
+            payload in prop::collection::vec(any::<u8>(), 0..256),
+            limit in 0u64..300,
+            reported in prop::option::of(0u64..300),
+        ) {
+            let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            let length = payload.len() as u64;
+            for limit in [0, limit, length, u64::MAX] {
+                for size_hint in [None, reported, Some(length), Some(u64::MAX)] {
+                    let mut reader = io::Cursor::new(&payload);
+                    let result = runtime.block_on(read_bounded(&mut reader, size_hint, limit));
+                    if size_hint.is_some_and(|size| size > limit) {
+                        prop_assert_eq!(reader.position(), 0);
+                        prop_assert_eq!(result, Err(crate::storage::StorageError::TooLarge));
+                    } else if length > limit {
+                        prop_assert_eq!(reader.position(), limit.saturating_add(1));
+                        prop_assert_eq!(result, Err(crate::storage::StorageError::TooLarge));
+                    } else {
+                        prop_assert_eq!(reader.position(), length);
+                        prop_assert_eq!(result.unwrap(), payload.as_slice());
+                    }
+                }
+            }
         }
-        assert_eq!(
-            read_bounded(&b"1234"[..], Some(4), 4).await.unwrap(),
-            b"1234"
-        );
     }
 
     #[tokio::test]

@@ -207,6 +207,14 @@ async fn cdn_bounds_both_s3_image_inputs_without_opening_the_breaker() {
         .add_query_param("layer", "large.png")
         .await
         .assert_status(StatusCode::PAYLOAD_TOO_LARGE);
+    // Consecutive rejections must not trip the five-failure breaker. Direct reads
+    // avoid the successful existence check that precedes a normal CDN miss.
+    for _ in 0..5 {
+        assert!(matches!(
+            storage.get_limited("large.png", limit).await,
+            Err(StorageError::TooLarge)
+        ));
+    }
     assert!(storage.is_healthy());
     server
         .get("/cdn/exact.png")
