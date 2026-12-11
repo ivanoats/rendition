@@ -195,21 +195,26 @@ The alpha channel is preserved. Invalid settings return HTTP 400.
 
 | Parameter | Values | Description |
 |---|---|---|
-| `layer` | asset path | Path to overlay image (resolved from same storage backend) |
-| `layer_pos` | `center` `topleft` `topright` `bottomleft` `bottomright` | Overlay position |
-| `layer_opacity` | 0–100 | Overlay opacity percentage |
+| `layer` | relative asset path | Overlay image, relative to the root of the source asset’s storage backend |
+| `layer_pos` | `center` `topleft` `topright` `bottomleft` `bottomright` | Placement on the resized image. Defaults to `center`. |
+| `layer_opacity` | integer 0–100 | Percentage of the overlay’s own opacity. Defaults to `100`. A value of `0` skips the overlay. |
+
+For example, this request places a logo at the bottom right of an 800-pixel-wide image.
+
+```text
+/cdn/products/boot.jpg?wid=800&layer=brand/logo.png&layer_pos=bottomright&layer_opacity=60
+```
+
+Rendition draws the overlay at its native size after crop and resize. Any part
+outside the canvas is clipped. Rotation, flipping, and sharpening then apply to
+the composite. Invalid layer settings return HTTP 400. A missing visible
+overlay returns HTTP 404.
 
 ### Presets
 
 | Parameter | Values | Description |
 |---|---|---|
 | `preset` | preset name | Expand a named transform preset stored in Redis. Explicit URL params override preset defaults. |
-
-**Example — product thumbnail with watermark:**
-
-```text
-/cdn/products/boot.jpg?preset=thumbnail&layer=assets/logo.png&layer_pos=bottomright&layer_opacity=60
-```
 
 ---
 

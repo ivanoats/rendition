@@ -6,8 +6,10 @@
 
 mod negotiate;
 mod sharpen;
+mod watermark;
 pub(crate) use negotiate::{negotiate_format, AutoFormats};
 pub use sharpen::UnsharpMask;
+pub use watermark::{LayerPosition, Watermark};
 
 use anyhow::{anyhow, Context};
 #[cfg(test)]
@@ -49,9 +51,16 @@ pub struct TransformParams {
     pub sharp: bool,
     /// Explicit radius, sigma, amount and threshold take precedence over the preset.
     pub unsharp: Option<UnsharpMask>,
+    /// Overlay configured by the layer, layer_pos and layer_opacity query parameters.
+    #[serde(flatten, deserialize_with = "watermark::from_query")]
+    pub watermark: Option<Watermark>,
 }
 
 impl TransformParams {
+    pub(crate) fn visible_watermark(&self) -> Option<&Watermark> {
+        self.watermark.as_ref().filter(|mark| mark.visible())
+    }
+
     fn sharpening(&self) -> Option<UnsharpMask> {
         self.unsharp
             .or_else(|| self.sharp.then(UnsharpMask::default))
@@ -79,6 +88,8 @@ impl TransformParams {
             flip: &'a Option<String>,
             fmt: &'a Option<String>,
             hei: Option<u32>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            layer: Option<&'a Watermark>,
             qlt: Option<u8>,
             rotate: Option<i32>,
             #[serde(skip_serializing_if = "Option::is_none")]
@@ -92,6 +103,7 @@ impl TransformParams {
             flip: &self.flip,
             fmt: &self.fmt,
             hei: self.hei,
+            layer: self.visible_watermark(),
             qlt: self.qlt,
             rotate: self.rotate,
             unsharp: self.sharpening(),
@@ -186,9 +198,19 @@ pub async fn apply(
     params: TransformParams,
     original_content_type: &str,
 ) -> anyhow::Result<(Vec<u8>, &'static str)> {
+    apply_with_layer(source, params, original_content_type, None).await
+}
+
+/// Apply transforms with the encoded overlay bytes supplied by the caller.
+pub async fn apply_with_layer(
+    source: Vec<u8>,
+    params: TransformParams,
+    original_content_type: &str,
+    layer: Option<Vec<u8>>,
+) -> anyhow::Result<(Vec<u8>, &'static str)> {
     let formats =
         (params.fmt.as_deref() == Some("auto")).then(|| negotiate_format(&Default::default()));
-    let result = apply_for_request(source, params, original_content_type, formats).await?;
+    let result = apply_for_request(source, params, original_content_type, formats, layer).await?;
     Ok((result.data, result.content_type))
 }
 
@@ -208,10 +230,17 @@ pub(crate) async fn apply_for_request(
     params: TransformParams,
     original_content_type: &str,
     formats: Option<AutoFormats>,
+    layer: Option<Vec<u8>>,
 ) -> anyhow::Result<TransformedImage> {
     let original_content_type = original_content_type.to_owned();
     tokio::task::spawn_blocking(move || {
-        apply_blocking(source, params, &original_content_type, formats)
+        apply_blocking(
+            source,
+            params,
+            &original_content_type,
+            formats,
+            layer.as_deref(),
+        )
     })
     .await
     .context("transform task panicked")?
@@ -224,6 +253,7 @@ fn apply_blocking(
     mut params: TransformParams,
     original_content_type: &str,
     formats: Option<AutoFormats>,
+    layer: Option<&[u8]>,
 ) -> anyhow::Result<TransformedImage> {
     ensure_vips();
 
@@ -240,6 +270,10 @@ fn apply_blocking(
 
     let image = apply_crop(image, &params)?;
     let image = apply_resize(image, &params)?;
+    let image = match params.visible_watermark() {
+        Some(mark) => mark.composite(image, layer.context("missing watermark bytes")?)?,
+        None => image,
+    };
     let image = apply_rotation(image, &params)?;
     let image = apply_flip(image, &params)?;
     let image = match params.sharpening() {

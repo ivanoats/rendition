@@ -130,6 +130,46 @@ async fn get_fetches_existing_object() {
 
 #[tokio::test]
 #[ignore = "requires LocalStack — run with `cargo test -- --ignored`"]
+async fn cdn_composites_a_watermark_from_the_same_bucket() {
+    use image::{ImageFormat, Rgb, RgbImage};
+    use rendition::{api, cache::MokaTransformCache, metrics::Metrics};
+    use std::{io::Cursor, sync::Arc, time::Duration};
+
+    let ep = endpoint().await;
+    let (bucket, storage) = fresh_bucket_and_storage().await;
+    let background = Rgb([10, 20, 30]);
+    let logo = Rgb([200, 150, 0]);
+    for (key, size, color) in [
+        ("product/base.png", 3, background),
+        ("brand/logo.png", 1, logo),
+    ] {
+        let mut png = Cursor::new(Vec::new());
+        RgbImage::from_pixel(size, size, color)
+            .write_to(&mut png, ImageFormat::Png)
+            .unwrap();
+        put_fixture(&ep, &bucket, key, png.get_ref(), "image/png").await;
+    }
+
+    let server = axum_test::TestServer::new(api::router(api::AppState {
+        storage: Arc::new(storage),
+        cache: Arc::new(MokaTransformCache::new(10, Duration::from_secs(60))),
+        metrics: Arc::new(Metrics::new()),
+    }))
+    .unwrap();
+    let response = server
+        .get("/cdn/product/base.png")
+        .add_query_param("layer", "brand/logo.png")
+        .await;
+    response.assert_status_ok();
+    let output = image::load_from_memory(response.as_bytes())
+        .unwrap()
+        .to_rgb8();
+    assert_eq!(*output.get_pixel(1, 1), logo);
+    assert_eq!(*output.get_pixel(0, 0), background);
+}
+
+#[tokio::test]
+#[ignore = "requires LocalStack — run with `cargo test -- --ignored`"]
 async fn get_returns_not_found_for_missing_key() {
     let (_bucket, storage) = fresh_bucket_and_storage().await;
     let err = storage.get("does-not-exist.jpg").await.unwrap_err();

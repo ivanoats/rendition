@@ -11,6 +11,9 @@ use std::fs;
 use std::sync::OnceLock;
 use tempfile::TempDir;
 
+#[path = "e2e/watermark.rs"]
+mod watermark;
+
 // Keep a process-lifetime VipsApp so fixture creation doesn't trigger
 // vips_shutdown.  The transform pipeline creates its own static VipsApp via
 // the same pattern; libvips handles double-init as a no-op.

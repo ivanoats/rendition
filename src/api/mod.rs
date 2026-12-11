@@ -19,6 +19,9 @@
 //! | `crop`    | Pre-resize crop region `x,y,w,h`                          | none        |
 //! | `sharp`   | Apply the default unsharp mask with `1`                    | off         |
 //! | `unsharp` | Unsharp mask `radius,sigma,amount,threshold`               | none        |
+//! | `layer`   | Watermark asset path in the same backend                  | none        |
+//! | `layer_pos` | Center or corner placement                              | `center`    |
+//! | `layer_opacity` | Overlay opacity percentage                          | `100`       |
 //!
 //! ## Caching
 //!
@@ -171,17 +174,29 @@ async fn serve_variant<S: StorageBackend>(
         Err(err) => return storage_error_response(asset_path, err),
     };
 
+    let layer = if let Some(mark) = params.visible_watermark() {
+        match state.storage.get(mark.path()).await {
+            Ok(layer) => Some(layer.data),
+            Err(err) => return storage_error_response(mark.path(), err),
+        }
+    } else {
+        None
+    };
+
     // ── Step 3: transform ───────────────────────────────────────────────────
-    match transform::apply_for_request(asset.data, params, &asset.content_type, formats).await {
+    match transform::apply_for_request(asset.data, params, &asset.content_type, formats, layer)
+        .await
+    {
         Ok(image) => {
             let response = CachedResponse {
                 data: image.data.into(),
                 content_type: image.content_type,
             };
             if let Some(key) = cache::compute_cache_key(asset_path, &image.params) {
-                state.cache.put_with_alpha(
+                state.cache.put_variant(
                     key,
                     asset_path,
+                    image.params.visible_watermark().map(|mark| mark.path()),
                     response.clone(),
                     image.source_has_alpha,
                 );
