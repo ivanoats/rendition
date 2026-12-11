@@ -104,7 +104,7 @@ Keep the seven units. Unit 6 owns the origin HTTP contract, including the remain
     - 193 default tests, 10 Redis integration tests and 11 LocalStack tests passed. The purge test verified authentication, all-or-nothing path validation, immediate eviction and preservation of unrelated variants. Formatting, Clippy and the build passed.
 - [ ] Unit 6 - Middleware - IN PROGRESS
   - [x] FR-04 - Enforce the configured inbound body limit on the public and admin listeners. Reject oversized declared or streamed bodies with 413 before dispatch and accept authenticated JSON at the configured boundary.
-    - Router tests cover bodyless routes, missing routes, chunked uploads, the configured limit above Axum’s 2 MiB extractor default, and absence of writes after rejection.
+    - Router tests cover bodyless routes, missing routes, chunked uploads, the configured limit above Axum’s 2 MiB extractor default, and absence of writes after rejection. Size metadata is checked before authentication. Streamed admin bodies are read after authentication under a total read deadline. CDN tracing covers early body rejections.
   - [ ] QA-04 - Bound stored source image and watermark reads before transformation.
   - [ ] Complete rate limiting, security headers, request tracing and correlation, error hardening, uniform transform validation and public CDN cache headers.
 - [ ] Unit 7 - Observability & Ops - PENDING

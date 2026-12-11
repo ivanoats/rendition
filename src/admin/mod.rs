@@ -45,13 +45,12 @@ pub(crate) async fn router(
         )
         .with_state(AdminState { store, enforcer })
         .merge(presets::router(preset_store))
-        .merge(purge::router(cache))
+        .merge(purge::router(cache));
+    use crate::middleware::{check_body_length, limit_body_reads, Listener};
+    let router = limit_body_reads(router, config, Listener::Admin)
         .route_layer(middleware::from_fn_with_state(auth, auth::authorize));
-    use crate::middleware::{limit_requests, Listener};
-    Ok(
-        limit_requests(router, config.max_payload_bytes, Listener::Admin)
-            .layer(middleware::from_fn(auth::correlate)),
-    )
+    Ok(check_body_length(router, config.max_payload_bytes)
+        .layer(middleware::from_fn(auth::correlate)))
 }
 
 #[derive(Deserialize)]

@@ -394,6 +394,7 @@ with a clear error if required variables are missing.
 | `RENDITION_CACHE_MAX_ENTRIES` | `1000` | Max transform cache entries (LRU eviction) |
 | `RENDITION_CACHE_TTL_SECONDS` | `3600` | Cache entry TTL |
 | `RENDITION_MAX_PAYLOAD_BYTES` | `52428800` | Maximum inbound body on both listeners (50 MiB). Oversized requests return HTTP 413, including chunked requests. |
+| `RENDITION_REQUEST_TIMEOUT_MS` | `30000` | Total time allowed to read an inbound body. Incomplete uploads receive HTTP 408. |
 | `RENDITION_MAX_DIMENSION` | `8192` | Maximum requested width or height in pixels |
 | `RENDITION_RATE_LIMIT_RPS` | `100` | Per-IP requests per second |
 | `RENDITION_RATE_LIMIT_BURST` | `200` | Per-IP burst capacity |

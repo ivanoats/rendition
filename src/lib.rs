@@ -130,11 +130,11 @@ async fn build_routers_with_presets(
             wire_router(storage, config, presets, embargo, info_link, cache)
         }
     };
-    use middleware::{limit_requests, Listener};
-    Ok((
-        limit_requests(router, config.max_payload_bytes, Listener::Cdn),
-        admin,
-    ))
+    use middleware::{check_body_length, limit_body_reads, Listener};
+    let router = limit_body_reads(router, config, Listener::Cdn);
+    let router =
+        check_body_length(router, config.max_payload_bytes).layer(TraceLayer::new_for_http());
+    Ok((router, admin))
 }
 
 fn wire_router<S>(
@@ -160,7 +160,6 @@ where
     Router::new()
         .route("/health", get(health_check))
         .merge(api::router(state))
-        .layer(TraceLayer::new_for_http())
 }
 
 async fn health_check() -> Json<Value> {

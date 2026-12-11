@@ -784,6 +784,23 @@ async fn admin_limit_checks_chunked_json_before_writing() {
     };
     let (_, admin) = rendition::build_routers(&config).await.unwrap();
     let admin = admin.unwrap();
+    for declared in [None, Some(limit + 1)] {
+        let unread = stream::poll_fn(|_| -> std::task::Poll<Option<Result<Bytes, Infallible>>> {
+            panic!("an unauthorized body must not be polled")
+        });
+        let mut request = Request::post("/admin/presets");
+        if let Some(length) = declared {
+            request = request.header(header::CONTENT_LENGTH, length);
+        }
+        let request = request.body(Body::from_stream(unread)).unwrap();
+        let response = admin.clone().as_service().call(request).await.unwrap();
+        let expected = if declared.is_some() {
+            StatusCode::PAYLOAD_TOO_LARGE
+        } else {
+            StatusCode::UNAUTHORIZED
+        };
+        assert_eq!(response.status(), expected);
+    }
     for (name, extra, expected) in [
         ("oversize", 1, StatusCode::PAYLOAD_TOO_LARGE),
         ("boundary", 0, StatusCode::CREATED),
