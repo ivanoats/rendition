@@ -26,7 +26,7 @@
 //!
 //! ## Caching
 //!
-//! `serve_asset` performs a cache lookup **before** hitting storage.  On a
+//! `serve_asset` checks embargoes before looking up cached bytes. On a
 //! hit the response is returned directly from [`AppState::cache`] without
 //! fetching the asset or running the libvips pipeline.  On a miss the result
 //! is stored in the cache after a successful transform.
@@ -46,6 +46,7 @@ use std::sync::Arc;
 
 use crate::{
     cache::{self, CachedResponse, TransformCache},
+    embargo::{EmbargoEnforcer, EmbargoStoreError},
     metrics::Metrics,
     preset::{self, PresetStore},
     storage::{content_type_from_ext, ByteSelection, StorageBackend, StorageError},
@@ -57,6 +58,8 @@ use crate::{
 pub struct AppState<S> {
     pub storage: Arc<S>,
     pub presets: Arc<dyn PresetStore>,
+    pub embargo: Option<Arc<EmbargoEnforcer>>,
+    pub embargo_info_link: Option<HeaderValue>,
     pub max_dimension: u32,
     /// In-process transform cache — keyed on SHA-256 of (path, params).
     pub cache: Arc<dyn TransformCache>,
@@ -74,6 +77,34 @@ where
         .with_state(state)
 }
 
+impl<S> AppState<S> {
+    async fn embargo_response(&self, path: &str) -> Option<Response> {
+        let embargo = self.embargo.as_ref()?;
+        let (status, message) = match embargo.check(path).await {
+            Ok(None) => return None,
+            Ok(Some(record)) => {
+                self.metrics.record_embargo_rejection();
+                tracing::info!(asset_path = path, embargo_until = %record.embargo_until, "CDN request blocked by embargo");
+                (
+                    StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
+                    "asset unavailable",
+                )
+            }
+            Err(EmbargoStoreError::InvalidInput(_)) => {
+                (StatusCode::BAD_REQUEST, "invalid asset path")
+            }
+            Err(_) => (StatusCode::SERVICE_UNAVAILABLE, "asset unavailable"),
+        };
+        let mut response = (status, [(header::CACHE_CONTROL, "no-store")], message).into_response();
+        if status == StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS {
+            if let Some(link) = &self.embargo_info_link {
+                response.headers_mut().insert(header::LINK, link.clone());
+            }
+        }
+        Some(response)
+    }
+}
+
 /// Vary belongs to the requesting URL, even when an explicit format shares its cached bytes.
 async fn serve_asset<S>(
     State(state): State<AppState<S>>,
@@ -85,6 +116,9 @@ async fn serve_asset<S>(
 where
     S: StorageBackend,
 {
+    if let Some(blocked) = state.embargo_response(&asset_path).await {
+        return blocked;
+    }
     let selection = ranges::requested(&method, &headers);
     let content_type = content_type_from_ext(&asset_path);
     if content_type.starts_with("video/") {
@@ -201,6 +235,13 @@ async fn serve_variant<S: StorageBackend>(
     formats: Option<AutoFormats>,
     selection: ByteSelection,
 ) -> Response {
+    if let Some(mark) = params.visible_watermark() {
+        if mark.path() != asset_path {
+            if let Some(blocked) = state.embargo_response(mark.path()).await {
+                return blocked;
+            }
+        }
+    }
     if let Some(hit) = cached_variant(state.cache.as_ref(), asset_path, &mut params, formats) {
         state.metrics.record_cache_hit();
         return ranges::image(selection, hit);
@@ -362,6 +403,8 @@ mod tests {
         AppState {
             storage: Arc::new(storage),
             presets: Arc::new(crate::preset::NoopPresetStore),
+            embargo: None,
+            embargo_info_link: None,
             max_dimension: crate::config::default_max_dimension(),
             cache: Arc::new(MokaTransformCache::new(100, Duration::from_secs(3600))),
             metrics: Arc::new(Metrics::new()),

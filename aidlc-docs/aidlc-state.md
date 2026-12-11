@@ -3,7 +3,7 @@
 ## Project Information
 - **Project Type**: Brownfield
 - **Start Date**: 2026-04-09T00:00:00Z
-- **Current Stage**: CONSTRUCTION - Unit 4 complete. Unit 5 (Embargo + Admin API) is next.
+- **Current Stage**: CONSTRUCTION - Unit 5 (Embargo + Admin API) in progress.
 
 ## Workspace State
 - **Existing Code**: Yes
@@ -86,7 +86,13 @@
   - [x] FR-19 - Content-aware smart crop with libvips attention detection, verified on off-center subjects in landscape and portrait images.
   - [x] FR-22 - Stream MP4, WebM, and MOV from local storage or S3. Serve single byte ranges with HTTP 206 and report unsatisfiable ranges with HTTP 416. Image ranges use the final encoded variant.
   - **Verification**: 175 default tests and 11 LocalStack tests passed. FFmpeg sought to 4.25 seconds over HTTP and decoded the same frame as the local MP4. Formatting, Clippy, and the build passed.
-- [ ] Unit 5 - Embargo + Admin API - PENDING
+- [ ] Unit 5 - Embargo + Admin API - IN PROGRESS
+  - [x] FR-11 (storage) - Create, read, edit, lift and list exact-path embargo records in Redis. Redis expires each record at its UTC release time.
+    - Four Redis integration tests cover concurrent edits, native expiry, reconnects, restart persistence and corrupt records. A three-primary cluster check listed all 150 test records and verified an edit and a lift.
+  - [x] FR-11 / FR-14 (CDN) - Cache exact-path hits and misses for the configured TTL and recheck at release time. Enforce HTTP 451 before cached images, visible watermark composites, video, HEAD or range delivery. Failed refreshes preserve active holds and return HTTP 503 for unverified paths.
+    - Verification passed for 184 default tests, 6 Redis tests and 11 LocalStack tests. Redis-backed CDN tests covered warm variants, release and extension. Formatting, Clippy and the build passed.
+    - PR review added TLS by default for Redis, revalidation of expired replies and a shared failure result for concurrent cache lookups. Regression coverage includes 20 waiters on one failed refresh.
+  - [ ] FR-12 / FR-13 / FR-14 (management) - Add authenticated embargo endpoints, cache invalidation and mutation auditing.
   - [ ] FR-18 (management) - Persist named presets in Redis and expose authenticated preset CRUD.
 - [ ] Unit 6 - Middleware - PENDING
 - [ ] Unit 7 - Observability & Ops - PENDING

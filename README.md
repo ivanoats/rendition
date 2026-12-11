@@ -72,9 +72,9 @@ That is a real Rendition URL. If it looks like a Scene7 URL, that is the point.
   `RENDITION_S3_ENDPOINT` — no code changes needed
 - In-process LRU transform cache (`moka`) — configurable capacity and TTL;
   SHA-256 cache keys
-- Embargoed assets: hold back campaign images until a launch date; returns
-  `HTTP 451 Unavailable For Legal Reasons` (RFC 7725) — not `403` or `404`
-- Admin API on an isolated internal port (`127.0.0.1:3001`) — OIDC SSO
+- Redis-backed embargoes with HTTP 451 enforcement for images, watermark layers,
+  and video on the CDN
+- Planned admin API on an isolated internal port (`127.0.0.1:3001`) — OIDC SSO
   (Okta, Azure AD, Google Workspace) or SHA-256 API key authentication
 - Prometheus `/metrics` endpoint and OpenTelemetry OTLP traces
 - Split health probes: `/health/live` (always 200) and `/health/ready`
@@ -253,9 +253,37 @@ HEAD returns the full response headers and an empty body. Requests with
 `If-Range` receive the full representation because the CDN currently emits
 no matching validator.
 
-## Admin API
+## Embargo storage
 
-The admin API runs on a separate internal listener (`127.0.0.1:3001` by default)
+Set `RENDITION_REDIS_URL` to enable embargo enforcement on the CDN. Rendition
+connects at startup. With the URL unset it logs a warning and serves assets
+with embargo enforcement disabled. Each Redis key `embargo:<asset_path>` holds
+a JSON record and expires at its UTC release time.
+
+The CDN checks the requested asset and any visible watermark before accessing
+storage or returning cached bytes. An active hold returns HTTP 451 with
+`Cache-Control: no-store` and the body `asset unavailable`. HEAD returns the
+same status with an empty body. Set `RENDITION_EMBARGO_INFO_URL` to include a
+public policy link on 451 responses.
+
+Each instance caches both active holds and misses for up to 30 seconds by
+default. It checks Redis again at a cached release time so an extension takes
+effect before serving the asset. On a failed refresh, a known active hold still
+returns 451. An unverified path returns 503, and the next request retries.
+Changes made directly in Redis can take up to the configured TTL to take effect
+at the origin. An upstream CDN with a previously cached copy also needs a purge
+when a new embargo begins.
+
+Run `docker compose up -d redis` to start a local Redis instance at
+`redis://127.0.0.1:6379` with append-only persistence on a named volume.
+Set `RENDITION_REDIS_ALLOW_PLAINTEXT=true` to use this development instance.
+Use `rediss://` or `rediss-cluster://` for TLS connections.
+Run `cargo test --locked --test redis_embargo -- --ignored` to exercise the
+adapter with isolated Redis containers.
+
+## Admin API (planned)
+
+The admin API design uses a separate internal listener (`127.0.0.1:3001` by default)
 and is never exposed via the public CDN port. All endpoints require
 authentication.
 
@@ -331,8 +359,10 @@ with a clear error if required variables are missing.
 | `RENDITION_RATE_LIMIT_KEY` | `peer_ip` | `peer_ip` or `x_forwarded_for` |
 | `RENDITION_CACHE_CONTROL_PUBLIC` | `public, max-age=31536000, immutable` | CDN `Cache-Control` header value |
 | `RENDITION_PUBLIC_BASE_URL` | — | Base URL for canonical asset URLs in API responses |
-| `RENDITION_REDIS_URL` | — | Redis connection URL for embargo and preset store |
-| `RENDITION_EMBARGO_CACHE_TTL_SECONDS` | `30` | In-process embargo cache TTL |
+| `RENDITION_REDIS_URL` | — | Redis connection URL that enables CDN embargo enforcement |
+| `RENDITION_REDIS_ALLOW_PLAINTEXT` | `false` | Allow plaintext Redis transport in local development |
+| `RENDITION_EMBARGO_CACHE_TTL_SECONDS` | `30` | In-process embargo lookup TTL in seconds. Use `0` to refresh on every request |
+| `RENDITION_EMBARGO_INFO_URL` | — | Public HTTP(S) policy page for the optional `rel="blocked-by"` link |
 | `RENDITION_OIDC_ISSUER` | — | OIDC issuer URL (e.g. `https://company.okta.com/oauth2/default`) |
 | `RENDITION_OIDC_AUDIENCE` | — | OIDC audience (e.g. `rendition-admin`) |
 | `RENDITION_OIDC_ADMIN_GROUP` | — | Required group claim for admin access |
