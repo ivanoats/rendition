@@ -132,7 +132,10 @@ impl S3Storage {
             .retry_config(RetryConfig::disabled())
             .load()
             .await;
-        let client = Client::new(&sdk_config);
+        let config = aws_sdk_s3::config::Builder::from(&sdk_config)
+            .force_path_style(true)
+            .build();
+        let client = Client::from_conf(config);
         let metrics: Arc<dyn StorageMetrics> = Arc::new(NoopMetrics);
         let circuit_breaker = Arc::new(CircuitBreaker::new(
             5,

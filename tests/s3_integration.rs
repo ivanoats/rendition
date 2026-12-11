@@ -16,7 +16,7 @@ use std::sync::OnceLock;
 use rendition::storage::{S3Storage, StorageBackend, StorageError};
 use testcontainers_modules::localstack::LocalStack;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
-use testcontainers_modules::testcontainers::ContainerAsync;
+use testcontainers_modules::testcontainers::{ContainerAsync, ImageExt};
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 
@@ -36,6 +36,8 @@ async fn endpoint() -> String {
     let container = container_cell()
         .get_or_init(|| async {
             LocalStack::default()
+                // The module's default 3.0 image sends the whole-object CRC32 on partial reads.
+                .with_tag("4.12.0")
                 .start()
                 .await
                 .expect("failed to start LocalStack container")
@@ -67,7 +69,7 @@ async fn fresh_bucket_and_storage() -> (String, S3Storage) {
     (bucket, storage)
 }
 
-async fn create_bucket(endpoint: &str, bucket: &str) {
+async fn fixture_client(endpoint: &str) -> aws_sdk_s3::Client {
     use aws_config::{BehaviorVersion, Region};
     use aws_credential_types::Credentials;
     let creds = Credentials::new("test", "test", None, None, "rendition-test-setup");
@@ -77,8 +79,16 @@ async fn create_bucket(endpoint: &str, bucket: &str) {
         .credentials_provider(creds)
         .load()
         .await;
-    let client = aws_sdk_s3::Client::new(&sdk);
-    client
+    // The mapped LocalStack endpoint has no bucket-specific hostnames.
+    let config = aws_sdk_s3::config::Builder::from(&sdk)
+        .force_path_style(true)
+        .build();
+    aws_sdk_s3::Client::from_conf(config)
+}
+
+async fn create_bucket(endpoint: &str, bucket: &str) {
+    fixture_client(endpoint)
+        .await
         .create_bucket()
         .bucket(bucket)
         .send()
@@ -87,18 +97,9 @@ async fn create_bucket(endpoint: &str, bucket: &str) {
 }
 
 async fn put_fixture(endpoint: &str, bucket: &str, key: &str, body: &[u8], content_type: &str) {
-    use aws_config::{BehaviorVersion, Region};
-    use aws_credential_types::Credentials;
     use aws_sdk_s3::primitives::ByteStream;
-    let creds = Credentials::new("test", "test", None, None, "rendition-test-setup");
-    let sdk = aws_config::defaults(BehaviorVersion::latest())
-        .region(Region::new("us-east-1"))
-        .endpoint_url(endpoint)
-        .credentials_provider(creds)
-        .load()
-        .await;
-    let client = aws_sdk_s3::Client::new(&sdk);
-    client
+    fixture_client(endpoint)
+        .await
         .put_object()
         .bucket(bucket)
         .key(key)
@@ -164,9 +165,7 @@ async fn get_range_returns_only_requested_bytes() {
         .get_range("bytes.bin", 10..50)
         .await
         .expect("get_range should succeed");
-    assert_eq!(asset.data.len(), 40);
-    assert_eq!(asset.data[0], 10);
-    assert_eq!(asset.data[39], 49);
+    assert_eq!(asset.data, full[10..50]);
     assert_eq!(asset.size, 40);
 }
 
