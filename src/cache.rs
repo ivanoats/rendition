@@ -20,7 +20,8 @@
 use bytes::Bytes;
 use moka::sync::Cache as MokaCache;
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use crate::transform::TransformParams;
@@ -99,6 +100,24 @@ pub trait TransformCache: Send + Sync + 'static {
         }
     }
 
+    /// Take a snapshot before reading source bytes on a cache miss.
+    fn generation(&self) -> u64 {
+        0
+    }
+
+    /// Skip a cache write when a purge occurred after the source read began.
+    fn put_variant_if_current(
+        &self,
+        _generation: u64,
+        key: CacheKey,
+        path: &str,
+        layer: Option<&str>,
+        response: CachedResponse,
+        source_has_alpha: bool,
+    ) {
+        self.put_variant(key, path, layer, response, source_has_alpha);
+    }
+
     /// Remove a single entry by key.  No-op if the key is not present.
     fn invalidate(&self, key: &CacheKey);
 
@@ -116,6 +135,7 @@ pub trait TransformCache: Send + Sync + 'static {
 /// Bounded transform cache with path-based invalidation across all input assets.
 pub struct MokaTransformCache {
     inner: MokaCache<CacheKey, Arc<CacheEntry>>,
+    generation: RwLock<u64>,
 }
 
 struct CacheEntry {
@@ -128,12 +148,27 @@ struct CacheEntry {
 impl MokaTransformCache {
     pub fn new(max_capacity: u64, ttl: Duration) -> Self {
         Self {
+            generation: RwLock::new(0),
             inner: MokaCache::builder()
                 .max_capacity(max_capacity)
                 .time_to_live(ttl)
                 .support_invalidation_closures()
                 .build(),
         }
+    }
+
+    pub(crate) fn invalidate_paths(&self, paths: HashSet<String>) {
+        if paths.is_empty() {
+            return;
+        }
+        let mut generation = self.generation.write().expect("cache generation lock");
+        self.inner
+            .invalidate_entries_if(move |_, entry| {
+                paths.contains(&entry.path)
+                    || entry.layer.as_ref().is_some_and(|p| paths.contains(p))
+            })
+            .expect("path invalidation enabled in MokaTransformCache::new");
+        *generation = generation.wrapping_add(1);
     }
 
     /// Run pending background eviction tasks.
@@ -207,13 +242,28 @@ impl TransformCache for MokaTransformCache {
         self.inner.invalidate(key);
     }
 
+    fn generation(&self) -> u64 {
+        *self.generation.read().expect("cache generation lock")
+    }
+
+    fn put_variant_if_current(
+        &self,
+        generation: u64,
+        key: CacheKey,
+        path: &str,
+        layer: Option<&str>,
+        response: CachedResponse,
+        source_has_alpha: bool,
+    ) {
+        // Serialize the generation check and insertion against purge registration.
+        let current = self.generation.read().expect("cache generation lock");
+        if *current == generation {
+            self.put_variant(key, path, layer, response, source_has_alpha);
+        }
+    }
+
     fn invalidate_by_path(&self, path: &str) {
-        let path = path.to_owned();
-        self.inner
-            .invalidate_entries_if(move |_, entry| {
-                entry.path == path || entry.layer.as_deref() == Some(path.as_str())
-            })
-            .expect("path invalidation enabled in MokaTransformCache::new");
+        self.invalidate_paths(HashSet::from([path.to_owned()]));
     }
 
     fn entry_count(&self) -> u64 {
@@ -288,6 +338,32 @@ mod tests {
     }
 
     // -- Basic get/put -------------------------------------------------------
+
+    #[test]
+    fn a_transform_started_before_purge_cannot_repopulate_the_cache() {
+        let cache = MokaTransformCache::new(16, Duration::from_secs(60));
+        let key = [1; 32];
+        let started = cache.generation();
+        cache.invalidate_by_path("mark.png");
+        cache.put_variant_if_current(
+            started,
+            key,
+            "base.png",
+            Some("mark.png"),
+            sample_response(),
+            false,
+        );
+        assert!(cache.get(&key).is_none());
+        cache.put_variant_if_current(
+            cache.generation(),
+            key,
+            "base.png",
+            Some("mark.png"),
+            sample_response(),
+            false,
+        );
+        assert!(cache.get(&key).is_some());
+    }
 
     #[test]
     fn get_returns_none_on_empty_cache() {

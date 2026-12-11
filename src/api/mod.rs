@@ -252,6 +252,7 @@ async fn serve_variant<S: StorageBackend>(
     }
 
     // ── Step 2: storage fetch ───────────────────────────────────────────────
+    let generation = state.cache.generation();
     match state.storage.exists(asset_path).await {
         Ok(true) => {}
         Ok(false) => {
@@ -288,7 +289,8 @@ async fn serve_variant<S: StorageBackend>(
                 content_type: image.content_type,
             };
             if let Some(key) = cache::compute_cache_key(asset_path, &image.params) {
-                state.cache.put_variant(
+                state.cache.put_variant_if_current(
+                    generation,
                     key,
                     asset_path,
                     image.params.visible_watermark().map(|mark| mark.path()),

@@ -690,3 +690,64 @@ async fn authenticated_presets_persist_and_change_cdn_output() {
         .await
         .assert_status_not_found();
 }
+
+#[tokio::test]
+#[ignore = "requires a Redis testcontainer"]
+async fn admin_purge_removes_cached_sources_and_watermark_dependents() {
+    use serde_json::{json, Value};
+    use sha2::{Digest, Sha256};
+    let redis = redis().await;
+    let assets = tempfile::tempdir().unwrap();
+    for name in ["first.png", "second.png", "logo.png"] {
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([12, 30, 60, 255]))
+            .save(assets.path().join(name))
+            .unwrap();
+    }
+    let token = uuid::Uuid::new_v4().to_string();
+    let config = AppConfig {
+        assets_path: assets.path().into(),
+        redis_url: Some(redis_url(&redis).await),
+        redis_allow_plaintext: true,
+        admin_api_keys: vec![hex::encode(Sha256::digest(token.as_bytes()))],
+        ..Default::default()
+    };
+    let (cdn, admin) = rendition::build_routers(&config).await.unwrap();
+    let cdn = TestServer::new(cdn).unwrap();
+    let admin = TestServer::new(admin.unwrap()).unwrap();
+    let branded = || {
+        cdn.get("/cdn/second.png")
+            .add_query_param("layer", "logo.png")
+    };
+    cdn.get("/cdn/first.png").await.assert_status_ok();
+    cdn.get("/cdn/second.png").await.assert_status_ok();
+    branded().await.assert_status_ok();
+    for name in ["first.png", "second.png", "logo.png"] {
+        std::fs::remove_file(assets.path().join(name)).unwrap();
+    }
+    let url = "/admin/purge";
+    cdn.post(url).await.assert_status_not_found();
+    let paths = json!({"paths":["first.png","logo.png","logo.png"]});
+    admin
+        .post(url)
+        .json(&paths)
+        .await
+        .assert_status(StatusCode::UNAUTHORIZED);
+    let authorized = || {
+        admin.post(url).add_header(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+        )
+    };
+    authorized()
+        .json(&json!({"paths":["first.png","../invalid"]}))
+        .await
+        .assert_status_bad_request();
+    cdn.get("/cdn/first.png").await.assert_status_ok();
+    branded().await.assert_status_ok();
+    let reply = authorized().json(&paths).await;
+    reply.assert_status_ok();
+    assert_eq!(reply.json::<Value>(), json!({"purged_count":2}));
+    cdn.get("/cdn/first.png").await.assert_status_not_found();
+    branded().await.assert_status_not_found();
+    cdn.get("/cdn/second.png").await.assert_status_ok();
+}

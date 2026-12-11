@@ -77,6 +77,10 @@ async fn build_routers_with_presets(
         )
         .into());
     }
+    let cache = Arc::new(MokaTransformCache::new(
+        config.cache_max_entries,
+        config.cache_ttl(),
+    ));
     let mut admin = None;
     let info_link = config.embargo_info_link()?;
     let embargo = match &config.redis_url {
@@ -93,7 +97,16 @@ async fn build_routers_with_presets(
                 Arc::new(RedisPresetStore::new(store.clone(), config.max_dimension));
             presets.get_or_insert_with(|| redis_presets.clone());
             if admin_enabled {
-                admin = Some(admin::router(config, store, enforcer.clone(), redis_presets).await?);
+                admin = Some(
+                    admin::router(
+                        config,
+                        store,
+                        enforcer.clone(),
+                        redis_presets,
+                        cache.clone(),
+                    )
+                    .await?,
+                );
             }
             Some(enforcer)
         }
@@ -109,11 +122,11 @@ async fn build_routers_with_presets(
     let router = match config.storage_backend {
         StorageBackendKind::Local => {
             let storage = LocalStorage::new(&config.assets_path, config.local_timeout_ms);
-            wire_router(storage, config, presets, embargo, info_link)
+            wire_router(storage, config, presets, embargo, info_link, cache)
         }
         StorageBackendKind::S3 => {
             let storage = S3Storage::new(&config.s3).await?;
-            wire_router(storage, config, presets, embargo, info_link)
+            wire_router(storage, config, presets, embargo, info_link, cache)
         }
     };
     Ok((router, admin))
@@ -125,6 +138,7 @@ fn wire_router<S>(
     presets: Arc<dyn PresetStore>,
     embargo: Option<Arc<EmbargoEnforcer>>,
     embargo_info_link: Option<HeaderValue>,
+    cache: Arc<MokaTransformCache>,
 ) -> Router
 where
     S: StorageBackend + Clone + Send + Sync + 'static,
@@ -134,10 +148,7 @@ where
         presets,
         embargo,
         embargo_info_link,
-        cache: Arc::new(MokaTransformCache::new(
-            config.cache_max_entries,
-            config.cache_ttl(),
-        )),
+        cache,
         metrics: Arc::new(Metrics::new()),
         max_dimension: config.max_dimension,
     };

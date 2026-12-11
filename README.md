@@ -353,11 +353,18 @@ the creator and creation time. Duplicate names return 409 and missing names
 return 404. Presets persist in Redis under `preset:<name>`. Each CDN request
 resolves the current definition before it checks the image cache.
 
-### Cache purge (planned)
+### Cache purge
 
 ```text
 POST   /admin/purge                  Invalidate in-process cache by path list
 ```
+
+Send `{"paths":["products/boot.jpg","brand/logo.png"]}` to the admin listener.
+The response `{"purged_count":2}` counts distinct paths requested. The purge
+covers cached images that use a listed path as their source or watermark.
+Transforms already in progress can finish their responses, but cannot refill
+the cache with pre-purge data. Call each serving instance to purge its local
+cache and use your CDN provider to purge edge copies.
 
 ---
 

@@ -2,6 +2,7 @@
 mod auth;
 mod oidc;
 mod presets;
+mod purge;
 
 use crate::{
     config::AppConfig,
@@ -33,6 +34,7 @@ pub(crate) async fn router(
     store: Arc<RedisEmbargoStore>,
     enforcer: Arc<EmbargoEnforcer>,
     preset_store: Arc<crate::preset::RedisPresetStore>,
+    cache: Arc<crate::cache::MokaTransformCache>,
 ) -> anyhow::Result<Router> {
     let auth = Arc::new(auth::Auth::new(config).await?);
     Ok(Router::new()
@@ -43,6 +45,7 @@ pub(crate) async fn router(
         )
         .with_state(AdminState { store, enforcer })
         .merge(presets::router(preset_store))
+        .merge(purge::router(cache))
         .route_layer(middleware::from_fn_with_state(auth, auth::authorize)))
 }
 

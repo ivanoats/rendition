@@ -51,7 +51,7 @@ impl EmbargoRecord {
     }
 }
 
-fn validate_path(path: &str) -> Result<(), EmbargoStoreError> {
+pub(crate) fn validate_path(path: &str) -> Result<(), EmbargoStoreError> {
     if path.contains(['\\', '\0']) || path.split('/').any(|part| matches!(part, "" | "." | "..")) {
         return Err(EmbargoStoreError::InvalidInput(
             "expected a relative asset path",
