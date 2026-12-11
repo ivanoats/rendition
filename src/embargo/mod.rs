@@ -74,7 +74,7 @@ fn present_note<'de, D: Deserializer<'de>>(
     Option::<String>::deserialize(deserializer).map(Some)
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum EmbargoStoreError {
     #[error("invalid embargo: {0}")]
     InvalidInput(&'static str),

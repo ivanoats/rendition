@@ -121,10 +121,13 @@ fn loads_with_oidc_config() {
 
 #[test]
 fn loads_with_redis_url() {
-    with_env(&[("RENDITION_REDIS_URL", "redis://localhost:6379")], || {
-        let cfg = AppConfig::load().expect("redis url should load");
-        assert_eq!(cfg.redis_url.as_deref(), Some("redis://localhost:6379"));
-    });
+    with_env(
+        &[("RENDITION_REDIS_URL", "rediss://localhost:6379")],
+        || {
+            let cfg = AppConfig::load().expect("redis url should load");
+            assert_eq!(cfg.redis_url.as_deref(), Some("rediss://localhost:6379"));
+        },
+    );
 }
 
 #[test]
@@ -251,6 +254,27 @@ fn invalid_storage_backend_fails() {
 }
 
 #[test]
+fn plaintext_redis_requires_explicit_development_configuration() {
+    for url in [
+        "redis://redis.internal:6379",
+        "redis-cluster://redis.internal:6379",
+    ] {
+        with_env(&[("RENDITION_REDIS_URL", url)], || {
+            assert!(matches!(AppConfig::load(), Err(ConfigError::Validation(_))));
+        });
+        with_env(
+            &[
+                ("RENDITION_REDIS_URL", url),
+                ("RENDITION_REDIS_ALLOW_PLAINTEXT", "true"),
+            ],
+            || {
+                assert!(AppConfig::load().unwrap().redis_allow_plaintext);
+            },
+        );
+    }
+}
+
+#[test]
 fn invalid_redis_url_fails() {
     with_env(&[("RENDITION_REDIS_URL", "not a url")], || {
         let err = AppConfig::load().unwrap_err();
@@ -312,7 +336,7 @@ fn debug_output_redacts_redis_url() {
     with_env(
         &[(
             "RENDITION_REDIS_URL",
-            "redis://user:password@localhost:6379",
+            "rediss://user:password@localhost:6379",
         )],
         || {
             let cfg = AppConfig::load().expect("config should load");

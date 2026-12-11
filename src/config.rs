@@ -100,8 +100,12 @@ pub struct AppConfig {
     pub public_base_url: Option<String>,
 
     /// Redis connection URL for the embargo and preset stores.
-    /// Required when admin features are in use; format `redis://host:port`.
+    /// Use `rediss://` for standalone Redis or `rediss-cluster://` for Redis Cluster.
     pub redis_url: Option<String>,
+
+    /// Permit plaintext Redis connections for local development.
+    #[serde(default)]
+    pub redis_allow_plaintext: bool,
 
     /// In-process embargo cache TTL, in seconds.
     #[serde(default = "default_embargo_cache_ttl_seconds")]
@@ -293,6 +297,20 @@ impl OidcConfig {
     }
 }
 
+pub(crate) fn validate_redis_scheme(
+    scheme: &str,
+    allow_plaintext: bool,
+) -> Result<(), &'static str> {
+    match scheme {
+        "rediss" | "rediss-cluster" => Ok(()),
+        "redis" | "redis-cluster" if allow_plaintext => Ok(()),
+        "redis" | "redis-cluster" => Err(
+            "Redis requires TLS unless RENDITION_REDIS_ALLOW_PLAINTEXT is enabled for development",
+        ),
+        _ => Err("invalid Redis URL scheme"),
+    }
+}
+
 // ---- Default impl ----------------------------------------------------------
 
 impl Default for AppConfig {
@@ -318,6 +336,7 @@ impl Default for AppConfig {
             cache_control_public: default_cache_control_public(),
             public_base_url: None,
             redis_url: None,
+            redis_allow_plaintext: false,
             embargo_cache_ttl_seconds: default_embargo_cache_ttl_seconds(),
             embargo_info_url: None,
             oidc: OidcConfig::default(),
@@ -523,10 +542,12 @@ impl AppConfig {
 
         // Validate redis_url format if present.
         if let Some(redis_url) = &self.redis_url {
-            Url::parse(redis_url).map_err(|e| ConfigError::InvalidUrl {
+            let url = Url::parse(redis_url).map_err(|e| ConfigError::InvalidUrl {
                 field: "RENDITION_REDIS_URL",
                 source: e,
             })?;
+            validate_redis_scheme(url.scheme(), self.redis_allow_plaintext)
+                .map_err(|message| ConfigError::Validation(message.into()))?;
         }
 
         self.embargo_info_link()?;

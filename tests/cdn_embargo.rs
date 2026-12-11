@@ -47,6 +47,7 @@ impl EmbargoStore for Store {
     async fn get(&self, path: &str) -> Result<Option<EmbargoRecord>, EmbargoStoreError> {
         self.reads.fetch_add(1, Ordering::Relaxed);
         if self.offline.load(Ordering::Relaxed) {
+            tokio::task::yield_now().await;
             return Err(EmbargoStoreError::Backend);
         }
         let record = self
@@ -126,9 +127,55 @@ async fn a_failed_refresh_never_extends_a_cached_permission() {
 }
 
 #[tokio::test]
+async fn expired_replies_are_rechecked_and_never_cached_as_permission() {
+    let path = "release.jpg";
+    let store = Arc::new(Store::default());
+    store.hold(path);
+    let mut expired = store.record.lock().unwrap().clone().unwrap();
+    expired.created_at = Utc::now() - TimeDelta::days(1);
+    expired.embargo_until = Utc::now() - TimeDelta::seconds(1);
+    *store.record.lock().unwrap() = Some(expired.clone());
+    let cache = EmbargoEnforcer::new(store.clone(), TTL);
+    let mut first = std::pin::pin!(cache.check(path));
+    assert!(futures_util::poll!(&mut first).is_pending());
+    store.hold(path);
+    assert!(first.await.unwrap().is_some());
+    assert_eq!(store.reads.load(Ordering::Relaxed), 2);
+
+    cache.invalidate(path);
+    *store.record.lock().unwrap() = Some(expired);
+    assert!(matches!(
+        cache.check(path).await,
+        Err(EmbargoStoreError::Backend)
+    ));
+    assert_eq!(store.reads.load(Ordering::Relaxed), 4);
+    store.record.lock().unwrap().take();
+    assert!(cache.check(path).await.unwrap().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn queued_requests_share_a_failed_refresh_and_the_next_request_retries() {
+    let store = Arc::new(Store::default());
+    let cache = EmbargoEnforcer::new(store.clone(), TTL);
+    let path = "queued.jpg";
+    store.hold(path);
+    assert!(cache.check(path).await.unwrap().is_some());
+    store.offline.store(true, Ordering::Relaxed);
+    tokio::time::advance(TTL).await;
+    let results = futures_util::future::join_all((0..20).map(|_| cache.check(path))).await;
+    assert!(results.iter().all(|result| matches!(result, Ok(Some(_)))));
+    assert_eq!(store.reads.load(Ordering::Relaxed), 2);
+    store.offline.store(false, Ordering::Relaxed);
+    store.record.lock().unwrap().take();
+    assert!(cache.check(path).await.unwrap().is_none());
+    assert_eq!(store.reads.load(Ordering::Relaxed), 3);
+}
+
+#[tokio::test]
 async fn startup_requires_a_working_store_when_a_redis_url_is_configured() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = rendition::config::AppConfig {
+        redis_allow_plaintext: true,
         redis_url: Some(format!("redis://{}", listener.local_addr().unwrap())),
         ..Default::default()
     };

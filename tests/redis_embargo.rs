@@ -35,7 +35,7 @@ async fn redis_url(redis: &ContainerAsync<Redis>) -> String {
 }
 
 async fn connect(redis: &ContainerAsync<Redis>) -> RedisEmbargoStore {
-    RedisEmbargoStore::connect(&redis_url(redis).await)
+    RedisEmbargoStore::connect_with_transport(&redis_url(redis).await, true)
         .await
         .unwrap()
 }
@@ -74,6 +74,7 @@ async fn configured_cdn_rechecks_embargoes_before_serving_warm_images_and_compos
     }
     let config = AppConfig {
         redis_url: Some(redis_url(&redis).await),
+        redis_allow_plaintext: true,
         embargo_cache_ttl_seconds: 0,
         assets_path: dir.path().into(),
         embargo_info_url: Some("https://example.com/media-policy".parse().unwrap()),
@@ -117,6 +118,7 @@ async fn cached_release_time_rechecks_redis_for_expiry_or_extension() {
     let dir = tempfile::tempdir().unwrap();
     let config = AppConfig {
         redis_url: Some(redis_url(&redis).await),
+        redis_allow_plaintext: true,
         assets_path: dir.path().into(),
         ..Default::default()
     };
@@ -333,6 +335,16 @@ async fn active_record_and_absolute_expiry_survive_redis_restart() {
 async fn malformed_or_miskeyed_records_surface_as_errors() {
     let redis = redis().await;
     let store = connect(&redis).await;
+    // A stale imported record without a Redis expiry must never grant delivery.
+    let mut stale = record("hero.jpg");
+    stale.created_at = Utc::now() - TimeDelta::days(1);
+    stale.embargo_until = Utc::now() - TimeDelta::hours(1);
+    let raw = serde_json::to_string(&stale).unwrap();
+    assert_eq!(cli(&redis, &["SET", "embargo:hero.jpg", &raw]).await, "OK");
+    assert!(matches!(
+        store.get("hero.jpg").await,
+        Err(EmbargoStoreError::Backend)
+    ));
     for value in [
         "{".to_owned(),
         serde_json::to_string(&record("other.jpg")).unwrap(),

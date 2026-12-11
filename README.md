@@ -276,6 +276,8 @@ when a new embargo begins.
 
 Run `docker compose up -d redis` to start a local Redis instance at
 `redis://127.0.0.1:6379` with append-only persistence on a named volume.
+Set `RENDITION_REDIS_ALLOW_PLAINTEXT=true` to use this development instance.
+Use `rediss://` or `rediss-cluster://` for TLS connections.
 Run `cargo test --locked --test redis_embargo -- --ignored` to exercise the
 adapter with isolated Redis containers.
 
@@ -358,6 +360,7 @@ with a clear error if required variables are missing.
 | `RENDITION_CACHE_CONTROL_PUBLIC` | `public, max-age=31536000, immutable` | CDN `Cache-Control` header value |
 | `RENDITION_PUBLIC_BASE_URL` | — | Base URL for canonical asset URLs in API responses |
 | `RENDITION_REDIS_URL` | — | Redis connection URL that enables CDN embargo enforcement |
+| `RENDITION_REDIS_ALLOW_PLAINTEXT` | `false` | Allow plaintext Redis transport in local development |
 | `RENDITION_EMBARGO_CACHE_TTL_SECONDS` | `30` | In-process embargo lookup TTL in seconds. Use `0` to refresh on every request |
 | `RENDITION_EMBARGO_INFO_URL` | — | Public HTTP(S) policy page for the optional `rel="blocked-by"` link |
 | `RENDITION_OIDC_ISSUER` | — | OIDC issuer URL (e.g. `https://company.okta.com/oauth2/default`) |

@@ -53,7 +53,9 @@ pub async fn build_app_with_presets(
     let info_link = config.embargo_info_link()?;
     let embargo = match &config.redis_url {
         Some(url) => {
-            let store = RedisEmbargoStore::connect(url).await?;
+            let store =
+                RedisEmbargoStore::connect_with_transport(url, config.redis_allow_plaintext)
+                    .await?;
             Some(Arc::new(EmbargoEnforcer::new(
                 Arc::new(store),
                 config.embargo_cache_ttl(),

@@ -26,10 +26,19 @@ pub struct RedisEmbargoStore {
 impl RedisEmbargoStore {
     /// Open a standalone or cluster connection using the configured Redis URL.
     pub async fn connect(redis_url: &str) -> Result<Self, EmbargoStoreError> {
-        match redis_url.split_once("://") {
-            Some(("redis" | "rediss" | "redis-cluster" | "rediss-cluster", _)) => {}
-            _ => return Err(EmbargoStoreError::InvalidInput("invalid Redis URL")),
-        }
+        Self::connect_with_transport(redis_url, false).await
+    }
+
+    /// Plaintext transport must be explicitly enabled for development servers.
+    pub async fn connect_with_transport(
+        redis_url: &str,
+        allow_plaintext: bool,
+    ) -> Result<Self, EmbargoStoreError> {
+        let (scheme, _) = redis_url
+            .split_once("://")
+            .ok_or(EmbargoStoreError::InvalidInput("invalid Redis URL"))?;
+        crate::config::validate_redis_scheme(scheme, allow_plaintext)
+            .map_err(EmbargoStoreError::InvalidInput)?;
         let config = Config::from_url(redis_url)
             .map_err(|_| EmbargoStoreError::InvalidInput("invalid Redis URL"))?;
         let pool = Builder::from_config(config)
@@ -47,14 +56,22 @@ impl RedisEmbargoStore {
 
     async fn read(&self, path: &str) -> Result<Option<(String, EmbargoRecord)>, EmbargoStoreError> {
         validate_path(path)?;
-        let raw: Option<String> = self.pool.get(format!("{PREFIX}{path}")).await?;
-        let Some(raw) = raw else { return Ok(None) };
-        let record: EmbargoRecord =
-            serde_json::from_str(&raw).map_err(|_| EmbargoStoreError::CorruptRecord)?;
-        if record.asset_path != path || record.validate().is_err() {
-            return Err(EmbargoStoreError::CorruptRecord);
+        let key = format!("{PREFIX}{path}");
+        // A reply can cross the old deadline while another writer extends it.
+        // Only Redis reporting a missing key establishes absence.
+        for _ in 0..2 {
+            let raw: Option<String> = self.pool.get(&key).await?;
+            let Some(raw) = raw else { return Ok(None) };
+            let record: EmbargoRecord =
+                serde_json::from_str(&raw).map_err(|_| EmbargoStoreError::CorruptRecord)?;
+            if record.asset_path != path || record.validate().is_err() {
+                return Err(EmbargoStoreError::CorruptRecord);
+            }
+            if record.embargo_until > Utc::now() {
+                return Ok(Some((raw, record)));
+            }
         }
-        Ok((record.embargo_until > Utc::now()).then_some((raw, record)))
+        Err(EmbargoStoreError::Backend)
     }
 }
 

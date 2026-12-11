@@ -1,4 +1,10 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use chrono::Utc;
 use moka::sync::Cache;
@@ -11,13 +17,38 @@ struct Lookup {
     record: Option<EmbargoRecord>,
 }
 
+#[derive(Default)]
+struct PathEntry {
+    failed_refreshes: AtomicUsize,
+    state: Mutex<PathState>,
+}
+
+#[derive(Default)]
+struct PathState {
+    cached: Option<Lookup>,
+    last_error: Option<EmbargoStoreError>,
+}
+
+impl PathState {
+    fn on_failure(
+        &self,
+        err: EmbargoStoreError,
+    ) -> Result<Option<EmbargoRecord>, EmbargoStoreError> {
+        // A failed refresh may preserve an active hold, but never permission.
+        match self.cached.as_ref().and_then(|hit| hit.record.as_ref()) {
+            Some(record) if record.embargo_until > Utc::now() => Ok(Some(record.clone())),
+            _ => Err(err),
+        }
+    }
+}
+
 /// Read-through cache shared by all CDN handlers in one process.
 pub struct EmbargoEnforcer {
     store: Arc<dyn EmbargoStore>,
     ttl: Duration,
     // Each path has its own refresh lock. Concurrent misses share a Redis read
     // without holding up requests for other assets.
-    paths: Cache<String, Arc<Mutex<Option<Lookup>>>>,
+    paths: Cache<String, Arc<PathEntry>>,
 }
 
 impl EmbargoEnforcer {
@@ -33,9 +64,12 @@ impl EmbargoEnforcer {
     pub async fn check(&self, path: &str) -> Result<Option<EmbargoRecord>, EmbargoStoreError> {
         validate_path(path)?;
         let entry = self.paths.get_with_by_ref(path, Default::default);
-        let mut cached = entry.lock().await;
+        // Observe failures before queueing. Callers already waiting for a refresh
+        // share its failure. A request starting after it completes can retry.
+        let failures_seen = entry.failed_refreshes.load(Ordering::Relaxed);
+        let mut state = entry.state.lock().await;
         let checked_at = Instant::now();
-        if let Some(hit) = cached.as_ref() {
+        if let Some(hit) = &state.cached {
             if hit.checked_at.elapsed() < self.ttl
                 && hit
                     .record
@@ -46,10 +80,15 @@ impl EmbargoEnforcer {
             }
         }
 
-        match self.store.get(path).await {
+        if failures_seen != entry.failed_refreshes.load(Ordering::Relaxed) {
+            if let Some(err) = &state.last_error {
+                return state.on_failure(err.clone());
+            }
+        }
+        match self.read_active(path).await {
             Ok(record) => {
-                let record = record.filter(|record| record.embargo_until > Utc::now());
-                *cached = Some(Lookup {
+                state.last_error = None;
+                state.cached = Some(Lookup {
                     checked_at,
                     record: record.clone(),
                 });
@@ -57,14 +96,22 @@ impl EmbargoEnforcer {
             }
             Err(err) => {
                 tracing::warn!(asset_path = path, error = %err, "embargo lookup failed");
-                // Retain the last known active embargo during an outage. An error
-                // never creates or renews permission to serve an asset.
-                match cached.as_ref().and_then(|hit| hit.record.as_ref()) {
-                    Some(record) if record.embargo_until > Utc::now() => Ok(Some(record.clone())),
-                    _ => Err(err),
-                }
+                state.last_error = Some(err.clone());
+                entry.failed_refreshes.fetch_add(1, Ordering::Relaxed);
+                state.on_failure(err)
             }
         }
+    }
+
+    async fn read_active(&self, path: &str) -> Result<Option<EmbargoRecord>, EmbargoStoreError> {
+        for _ in 0..2 {
+            let record = self.store.get(path).await?;
+            if record.as_ref().is_none_or(|r| r.embargo_until > Utc::now()) {
+                return Ok(record);
+            }
+            // The reply expired in flight. Ask the store whether it was extended.
+        }
+        Err(EmbargoStoreError::Backend)
     }
 
     /// Call after a successful mutation. In-flight reads can only populate
