@@ -248,7 +248,9 @@ pub(crate) async fn apply_for_request(
     layer: Option<Vec<u8>>,
 ) -> anyhow::Result<TransformedImage> {
     let original_content_type = original_content_type.to_owned();
+    let span = tracing::Span::current();
     tokio::task::spawn_blocking(move || {
+        let _entered = span.enter();
         apply_blocking(
             source,
             params,

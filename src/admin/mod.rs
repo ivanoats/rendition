@@ -46,11 +46,13 @@ pub(crate) async fn router(
         .with_state(AdminState { store, enforcer })
         .merge(presets::router(preset_store))
         .merge(purge::router(cache));
-    use crate::middleware::{check_body_length, limit_body_reads, Listener};
+    use crate::middleware::{check_body_length, limit_body_reads, trace_requests, Listener};
     let router = limit_body_reads(router, config, Listener::Admin)
         .route_layer(middleware::from_fn_with_state(auth, auth::authorize));
-    Ok(check_body_length(router, config.max_payload_bytes)
-        .layer(middleware::from_fn(auth::correlate)))
+    Ok(trace_requests(
+        check_body_length(router, config.max_payload_bytes),
+        Listener::Admin,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -113,7 +115,8 @@ impl AdminState {
     ) -> Result<Response, ApiError> {
         // Once accepted, finish the write and invalidate the shared CDN cache even
         // if the HTTP caller disconnects. The durable audit entry is part of the write.
-        tokio::spawn(self.apply_change(path, actor, mutation))
+        use tracing::Instrument;
+        tokio::spawn(self.apply_change(path, actor, mutation).in_current_span())
             .await
             .map_err(|_| ApiError(EmbargoStoreError::Backend))?
     }
@@ -143,7 +146,7 @@ impl AdminState {
         let record = result?;
         tracing::info!(
             target: "rendition::audit",
-            action, asset_path = %path, actor = %actor.actor,
+            action, asset_sha256 = %crate::embargo::audit_fingerprint(&path), actor_sha256 = %crate::embargo::audit_fingerprint(&actor.actor),
             request_id = %actor.request_id,
             embargo_until = ?record.as_ref().map(|r| r.embargo_until),
             "embargo mutation"

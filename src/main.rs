@@ -10,12 +10,23 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    // Keep correlation fields on warnings and errors when INFO access events are
+    // filtered out. This internal target contains only the request span.
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "rendition=debug,tower_http=debug".into())
+        .add_directive(
+            "rendition::request_context=info"
+                .parse()
+                .expect("static trace directive"),
+        );
     tracing_subscriber::registry()
+        .with(filter)
         .with(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "rendition=debug,tower_http=debug".into()),
+            tracing_subscriber::fmt::layer()
+                .json()
+                .with_current_span(false)
+                .with_writer(std::io::stdout),
         )
-        .with(tracing_subscriber::fmt::layer())
         .init();
 
     // Fail-fast configuration load. Any error must prevent the process from
@@ -29,8 +40,7 @@ async fn main() -> ExitCode {
         }
     };
 
-    // Custom Debug impl on AppConfig redacts sensitive fields.
-    tracing::info!("Loaded config: {config:?}");
+    tracing::info!(storage = ?config.storage_backend, "configuration loaded");
 
     let (cdn, admin) = match rendition::build_routers(&config).await {
         Ok(app) => app,

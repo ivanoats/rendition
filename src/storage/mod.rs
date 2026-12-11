@@ -105,6 +105,20 @@ pub enum StorageError {
     },
 }
 
+impl StorageError {
+    pub(crate) fn outcome(&self) -> Outcome {
+        match self {
+            Self::NotFound => Outcome::NotFound,
+            Self::TooLarge => Outcome::TooLarge,
+            Self::Unavailable { .. } => Outcome::Unavailable,
+            Self::Timeout { .. } => Outcome::Timeout,
+            Self::CircuitOpen => Outcome::CircuitOpen,
+            Self::InvalidPath { .. } => Outcome::InvalidPath,
+            Self::Other { .. } => Outcome::Other,
+        }
+    }
+}
+
 impl PartialEq for StorageError {
     /// Cheap equality on the discriminant-only variants. Variants that
     /// carry inner errors (`Unavailable`, `Other`) are never equal — use

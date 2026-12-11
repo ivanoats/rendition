@@ -9,6 +9,12 @@ use serde::{Deserialize, Deserializer, Serialize};
 pub(crate) use store::AuditActor;
 pub use store::RedisEmbargoStore;
 
+/// Link operational events by asset or actor while keeping raw values in the Redis audit.
+pub(crate) fn audit_fingerprint(value: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(value.as_bytes()))
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct EmbargoRecord {
     pub asset_path: String,

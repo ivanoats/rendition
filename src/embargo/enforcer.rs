@@ -95,7 +95,7 @@ impl EmbargoEnforcer {
                 Ok(record)
             }
             Err(err) => {
-                tracing::warn!(asset_path = path, error = %err, "embargo lookup failed");
+                tracing::warn!(asset_sha256 = %super::audit_fingerprint(path), error = %err, "embargo lookup failed");
                 state.last_error = Some(err.clone());
                 entry.failed_refreshes.fetch_add(1, Ordering::Relaxed);
                 state.on_failure(err)

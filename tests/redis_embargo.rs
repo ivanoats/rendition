@@ -1,4 +1,7 @@
 //! Run with a container engine and cargo test --test redis_embargo -- --ignored.
+#[path = "support/request_logs.rs"]
+mod request_logs;
+
 use std::time::Duration;
 
 use axum::http::{header, HeaderValue, StatusCode};
@@ -382,6 +385,7 @@ async fn admin_mutations_invalidate_cdn_cache_and_append_actor_and_snapshots() {
         admin_api_keys: vec![hash.clone()],
         ..Default::default()
     };
+    let logs = request_logs::RequestLogs::capture();
     let (cdn, admin) = rendition::build_routers(&config).await.unwrap();
     let cdn = TestServer::new(cdn).unwrap();
     let admin = TestServer::new(admin.unwrap()).unwrap();
@@ -411,9 +415,14 @@ async fn admin_mutations_invalidate_cdn_cache_and_append_actor_and_snapshots() {
         .json(&create)
         .await
         .assert_status(StatusCode::UNAUTHORIZED);
+    let supplied_id = uuid::Uuid::new_v4().to_string();
     let created = admin
         .post(collection)
         .add_header(header::AUTHORIZATION, auth.clone())
+        .add_header(
+            header::HeaderName::from_static("x-request-id"),
+            HeaderValue::from_str(&supplied_id).unwrap(),
+        )
         .json(&create)
         .await;
     created.assert_status(StatusCode::CREATED);
@@ -422,6 +431,22 @@ async fn admin_mutations_invalidate_cdn_cache_and_append_actor_and_snapshots() {
         .to_str()
         .unwrap()
         .to_owned();
+    assert_eq!(request_id, supplied_id);
+    let events = logs.events();
+    assert!(!serde_json::to_string(&events).unwrap().contains(&token));
+    let scope_for_create = |event: &&serde_json::Value| {
+        event["spans"][0]["listener"] == "admin" && event["spans"][0]["request_id"] == supplied_id
+    };
+    let correlated: Vec<_> = events.iter().filter(scope_for_create).collect();
+    assert!(correlated.iter().any(|e| e["target"] == "rendition::http"
+        && e["fields"]["status"] == 201
+        && e["spans"][0]["path"] == collection));
+    assert!(correlated.iter().any(|e| e["target"] == "rendition::audit"
+        && e["fields"]["action"] == "create"
+        && e["fields"]["request_id"] == supplied_id));
+    assert!(events.iter().any(|e| e["target"] == "rendition::http"
+        && e["fields"]["status"] == 401
+        && e["spans"][0]["listener"] == "admin"));
     let first = created.json::<EmbargoRecord>();
     assert_eq!(first.created_by, format!("api-key:{}", &hash[..16]));
     cdn.get(&asset)

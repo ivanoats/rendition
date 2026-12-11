@@ -319,7 +319,7 @@ impl S3Storage {
 }
 
 impl StorageBackend for S3Storage {
-    #[instrument(skip(self))]
+    #[instrument(skip(self, path))]
     async fn open_media(
         &self,
         path: &str,
@@ -364,7 +364,7 @@ impl StorageBackend for S3Storage {
         self.get_limited(path, u64::MAX).await
     }
 
-    #[instrument(skip(self), fields(backend = "s3", op = "get"))]
+    #[instrument(skip(self, path), fields(backend = "s3", op = "get"))]
     async fn get_limited(&self, path: &str, max_bytes: u64) -> Result<Asset, StorageError> {
         let started = Instant::now();
         let key = match compose_key(&self.prefix, path) {
@@ -382,7 +382,7 @@ impl StorageBackend for S3Storage {
         result
     }
 
-    #[instrument(skip(self), fields(backend = "s3", op = "exists"))]
+    #[instrument(skip(self, path), fields(backend = "s3", op = "exists"))]
     async fn exists(&self, path: &str) -> Result<bool, StorageError> {
         let started = Instant::now();
         let key = match compose_key(&self.prefix, path) {
@@ -406,7 +406,7 @@ impl StorageBackend for S3Storage {
         result
     }
 
-    #[instrument(skip(self), fields(backend = "s3", op = "get_range"))]
+    #[instrument(skip(self, path), fields(backend = "s3", op = "get_range"))]
     async fn get_range(
         &self,
         path: &str,
@@ -451,16 +451,10 @@ fn object_length(value: Option<i64>) -> Result<u64, StorageError> {
 }
 
 fn outcome_of<T>(result: &Result<T, StorageError>) -> Outcome {
-    match result {
-        Ok(_) => Outcome::Success,
-        Err(StorageError::NotFound) => Outcome::NotFound,
-        Err(StorageError::TooLarge) => Outcome::TooLarge,
-        Err(StorageError::Unavailable { .. }) => Outcome::Unavailable,
-        Err(StorageError::Timeout { .. }) => Outcome::Timeout,
-        Err(StorageError::CircuitOpen) => Outcome::CircuitOpen,
-        Err(StorageError::InvalidPath { .. }) => Outcome::InvalidPath,
-        Err(StorageError::Other { .. }) => Outcome::Other,
-    }
+    result
+        .as_ref()
+        .err()
+        .map_or(Outcome::Success, StorageError::outcome)
 }
 
 fn full_jitter_delay(attempt: u32, base: Duration) -> Duration {

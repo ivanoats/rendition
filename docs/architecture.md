@@ -42,7 +42,7 @@ flowchart TD
     RP --> Pool
 ```
 
-Admin JWTs use cached signing keys, issuer, audience, expiration and group or role membership. Service keys use a constant-time comparison against configured SHA-256 digests. Admin responses carry a correlation ID. Authentication and membership denials log the route template, method, status and request ID. The CDN has a Tower trace layer. Atomic counters record cache hits, misses and embargo rejections. Unit 7 will expose metrics and dependency-aware probes. [Admin authentication](../src/admin/auth.rs) · [OIDC validation](../src/admin/oidc.rs) · [Counters](../src/metrics.rs)
+Admin JWTs use cached signing keys, issuer, audience, expiration and group or role membership. Service keys use a constant-time comparison against configured SHA-256 digests. Both listeners return a correlation UUID, including early errors and unmatched routes. A shared Tower trace layer records the route template, listener, method, response status and latency to response headers as JSON on stdout. The admin audit uses the same ID. Atomic counters record cache hits, misses and embargo rejections. Unit 7 will expose metrics and dependency-aware probes. [Admin authentication](../src/admin/auth.rs) · [OIDC validation](../src/admin/oidc.rs) · [Counters](../src/metrics.rs)
 
 ## Public request lifecycle
 
@@ -115,7 +115,7 @@ flowchart TD
     AdminLimit --> Auth["Verify bearer and authorize"] --> Body["Bound and time the body read"] --> AdminRoutes["Management routes"]
 ```
 
-Apply correlation and security headers across early rejections. The public asset policy preserves media ranges, negotiation and `no-store` denials. The internal listener keeps authentication and audit correlation. Both listeners enforce the inbound body limit and time streamed reads. On an image cache miss, the local or S3 adapter checks each source and visible watermark against the same byte limit before libvips runs. The full request deadline and limits on concurrent and queued transforms remain planned. [Unit 6 acceptance criteria](../aidlc-docs/inception/plans/execution-plan.md#unit-6-acceptance)
+Request correlation and tracing wrap early rejections on both listeners. Unit 6 will add the shared security headers. The public asset policy preserves media ranges, negotiation and `no-store` denials. The internal listener keeps authentication and audit correlation. Both listeners enforce the inbound body limit and time streamed reads. On an image cache miss, the local or S3 adapter checks each source and visible watermark against the same byte limit before libvips runs. The full request deadline and limits on concurrent and queued transforms remain planned. [Unit 6 acceptance criteria](../aidlc-docs/inception/plans/execution-plan.md#unit-6-acceptance)
 
 ## Deployment topology planned for Unit 7
 
