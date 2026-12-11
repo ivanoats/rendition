@@ -549,3 +549,144 @@ async fn admin_cannot_change_an_embargo_if_the_audit_append_fails() {
         .assert_status(StatusCode::SERVICE_UNAVAILABLE);
     assert!(store.get(path).await.unwrap().is_some());
 }
+
+#[tokio::test]
+#[ignore = "requires a Redis testcontainer"]
+async fn authenticated_presets_persist_and_change_cdn_output() {
+    use image::GenericImageView;
+    use serde_json::{json, Value};
+    use sha2::{Digest, Sha256};
+
+    let redis = redis().await;
+    let assets = tempfile::tempdir().unwrap();
+    image::RgbImage::from_pixel(48, 48, image::Rgb([10, 20, 30]))
+        .save(assets.path().join("product.png"))
+        .unwrap();
+    let token = uuid::Uuid::new_v4().to_string();
+    let hash = hex::encode(Sha256::digest(token.as_bytes()));
+    let config = AppConfig {
+        assets_path: assets.path().into(),
+        redis_url: Some(redis_url(&redis).await),
+        redis_allow_plaintext: true,
+        admin_api_keys: vec![hash.clone()],
+        max_dimension: 64,
+        ..Default::default()
+    };
+    let (cdn, admin) = rendition::build_routers(&config).await.unwrap();
+    let cdn = TestServer::new(cdn).unwrap();
+    let admin_router = admin.unwrap();
+    let other_client = TestServer::new(admin_router.clone()).unwrap();
+    let admin = TestServer::new(admin_router).unwrap();
+    let collection = "/admin/presets";
+    let item = "/admin/presets/thumbnail";
+    let media = "/cdn/product.png";
+    let create = json!({"name":"thumbnail","params":{"wid":12,"hei":8,"fit":"stretch","sharp":1}});
+    for req in [
+        admin.get(collection),
+        admin.get(item),
+        admin.post(collection),
+        admin.put(item),
+        admin.delete(item),
+    ] {
+        req.await.assert_status(StatusCode::UNAUTHORIZED);
+    }
+    cdn.get(collection).await.assert_status_not_found();
+    let auth = HeaderValue::from_str(&format!("Bearer {token}")).unwrap();
+    for bad in [
+        json!({"name":"bad/name","params":{}}),
+        json!({"name":"nested","params":{"preset":"another"}}),
+        json!({"name":"big","params":{"wid":65}}),
+    ] {
+        admin
+            .post(collection)
+            .add_header(header::AUTHORIZATION, auth.clone())
+            .json(&bad)
+            .await
+            .assert_status_bad_request();
+    }
+    let new_preset = |client: &TestServer| {
+        client
+            .post(collection)
+            .add_header(header::AUTHORIZATION, auth.clone())
+            .json(&create)
+    };
+    let (a, b) = tokio::join!(new_preset(&admin), new_preset(&other_client));
+    let (created, duplicate) = if a.status_code() == StatusCode::CREATED {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    created.assert_status(StatusCode::CREATED);
+    duplicate.assert_status(StatusCode::CONFLICT);
+    let record = created.json::<Value>();
+    assert_eq!(record["created_by"], format!("api-key:{}", &hash[..16]));
+    assert_eq!(record["params"], create["params"]);
+    assert_eq!(
+        admin
+            .get(item)
+            .add_header(header::AUTHORIZATION, auth.clone())
+            .await
+            .json::<Value>(),
+        record
+    );
+    assert_eq!(
+        admin
+            .get(collection)
+            .add_header(header::AUTHORIZATION, auth.clone())
+            .await
+            .json::<Value>(),
+        json!([record])
+    );
+    let media_request = || cdn.get(media).add_query_param("preset", "thumbnail");
+    let dimensions = |r: axum_test::TestResponse| {
+        r.assert_status_ok();
+        image::load_from_memory(r.as_bytes()).unwrap().dimensions()
+    };
+    assert_eq!(dimensions(media_request().await), (12, 8));
+    assert_eq!(
+        dimensions(media_request().add_query_param("wid", "9").await),
+        (9, 8)
+    );
+
+    let changed = admin
+        .put(item)
+        .add_header(header::AUTHORIZATION, auth.clone())
+        .json(&json!({"params":{"wid":6,"fmt":"png"}}))
+        .await;
+    changed.assert_status_ok();
+    let changed = changed.json::<Value>();
+    assert_eq!(changed["created_at"], record["created_at"]);
+    assert_eq!(changed["created_by"], record["created_by"]);
+    assert_eq!(dimensions(media_request().await), (6, 6));
+    let independent = TestServer::new(rendition::build_app(&config).await.unwrap()).unwrap();
+    assert_eq!(
+        dimensions(
+            independent
+                .get(media)
+                .add_query_param("preset", "thumbnail")
+                .await
+        ),
+        (6, 6)
+    );
+    admin
+        .delete(item)
+        .add_header(header::AUTHORIZATION, auth.clone())
+        .await
+        .assert_status(StatusCode::NO_CONTENT);
+    independent
+        .get(media)
+        .add_query_param("preset", "thumbnail")
+        .await
+        .assert_status_not_found();
+    admin
+        .put(item)
+        .add_header(header::AUTHORIZATION, auth.clone())
+        .json(&json!({"params":{}}))
+        .await
+        .assert_status_not_found();
+    admin
+        .delete(item)
+        .add_header(header::AUTHORIZATION, auth)
+        .await
+        .assert_status_not_found();
+}

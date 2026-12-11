@@ -308,21 +308,25 @@ fn apply_crop(image: VipsImage, params: &TransformParams) -> anyhow::Result<Vips
     let Some(crop_str) = &params.crop else {
         return Ok(image);
     };
-    let parts: Vec<i32> = crop_str
-        .split(',')
-        .map(|s| {
-            s.trim()
-                .parse::<i32>()
-                .context("crop values must be integers")
-        })
-        .collect::<anyhow::Result<_>>()?;
-    anyhow::ensure!(
-        parts.len() == 4,
-        "crop must be x,y,w,h (got {} parts)",
-        parts.len()
-    );
-    ops::extract_area(&image, parts[0], parts[1], parts[2], parts[3])
-        .context("crop (extract_area) failed")
+    let [x, y, w, h] = crop_rectangle(crop_str).map_err(anyhow::Error::msg)?;
+    ops::extract_area(&image, x, y, w, h).context("crop (extract_area) failed")
+}
+
+pub(crate) fn crop_rectangle(crop: &str) -> Result<[i32; 4], &'static str> {
+    let mut parts = crop.split(',');
+    let mut rect = [0; 4];
+    for field in &mut rect {
+        *field = parts
+            .next()
+            .ok_or("crop must be x,y,w,h")?
+            .trim()
+            .parse()
+            .map_err(|_| "crop values must be integers")?;
+    }
+    if parts.next().is_some() || rect[0] < 0 || rect[1] < 0 || rect[2] <= 0 || rect[3] <= 0 {
+        return Err("crop requires non-negative offsets and positive dimensions");
+    }
+    Ok(rect)
 }
 
 fn apply_resize(image: VipsImage, params: &TransformParams) -> anyhow::Result<VipsImage> {

@@ -55,6 +55,10 @@ pub struct RedisEmbargoStore {
 }
 
 impl RedisEmbargoStore {
+    pub(crate) fn pool(&self) -> &Pool {
+        &self.pool
+    }
+
     /// Open a standalone or cluster connection using the configured Redis URL.
     pub async fn connect(redis_url: &str) -> Result<Self, EmbargoStoreError> {
         Self::connect_with_transport(redis_url, false).await

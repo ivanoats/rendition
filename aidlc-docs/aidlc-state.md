@@ -94,6 +94,8 @@
     - PR review added TLS by default for Redis, revalidation of expired replies and a shared failure result for concurrent cache lookups. Regression coverage includes 20 waiters on one failed refresh.
   - [x] FR-12 / FR-13 / FR-14 (management) - Create, inspect, list, update and lift embargoes on the separate admin listener. OIDC group or role checks and hashed service keys authenticate callers. Successful writes append Redis audit entries, emit structured events and invalidate the shared local CDN cache.
     - 190 default tests, 8 Redis tests and 11 LocalStack tests passed. Coverage includes OIDC key rotation, shortening a cached hold and rejecting a mutation when the audit stream is unavailable. A live three-primary Redis Cluster test verified both HTTP listeners and all 12 audit entries across four assets.
-  - [ ] FR-18 (management) - Persist named presets in Redis and expose authenticated preset CRUD.
+  - [x] FR-18 (management) - Persist named presets in Redis and expose authenticated preset CRUD. The CDN resolves the current preset before checking cached variants.
+    - 192 default tests, 9 Redis tests and 11 LocalStack tests passed. A live three-primary Redis Cluster test created, listed, updated and deleted 40 presets across all three primaries.
+  - [ ] SVC-06 - Purge cached transforms by source or watermark path on the receiving instance.
 - [ ] Unit 6 - Middleware - PENDING
 - [ ] Unit 7 - Observability & Ops - PENDING

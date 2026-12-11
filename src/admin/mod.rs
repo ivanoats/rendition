@@ -1,6 +1,7 @@
 //! Management routes for the internal listener.
 mod auth;
 mod oidc;
+mod presets;
 
 use crate::{
     config::AppConfig,
@@ -31,6 +32,7 @@ pub(crate) async fn router(
     config: &AppConfig,
     store: Arc<RedisEmbargoStore>,
     enforcer: Arc<EmbargoEnforcer>,
+    preset_store: Arc<crate::preset::RedisPresetStore>,
 ) -> anyhow::Result<Router> {
     let auth = Arc::new(auth::Auth::new(config).await?);
     Ok(Router::new()
@@ -39,8 +41,9 @@ pub(crate) async fn router(
             "/admin/embargoes/*path",
             get(status).put(update).delete(lift),
         )
-        .route_layer(middleware::from_fn_with_state(auth, auth::authorize))
-        .with_state(AdminState { store, enforcer }))
+        .with_state(AdminState { store, enforcer })
+        .merge(presets::router(preset_store))
+        .route_layer(middleware::from_fn_with_state(auth, auth::authorize)))
 }
 
 #[derive(Deserialize)]

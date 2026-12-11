@@ -228,8 +228,9 @@ in a format the client accepts. Equivalent explicit URLs share the cached image.
 Watermark options can be overridden individually. An explicit `sharp=0` also
 disables a preset’s custom unsharp mask.
 
-Applications can supply a `PresetStore` through `build_app_with_presets`.
-The stock binary currently uses an empty store. Unknown names return HTTP 404,
+The CDN loads named presets from Redis when `RENDITION_REDIS_URL` is set.
+Without Redis, its default store is empty. Applications can inject a store with
+`build_app_with_presets`. Unknown names return HTTP 404,
 invalid names return HTTP 400, and a store failure returns HTTP 503.
 
 ---
@@ -329,7 +330,7 @@ and retention for the audit history. Each mutation also emits a structured
 `rendition::audit` event. The response carries the correlation UUID in
 `X-Request-Id`.
 
-### Preset endpoints (planned for Unit 5)
+### Preset endpoints
 
 ```text
 POST   /admin/presets                Create a named preset
@@ -338,6 +339,19 @@ GET    /admin/presets/{name}         Get a preset
 PUT    /admin/presets/{name}         Update a preset
 DELETE /admin/presets/{name}         Delete a preset
 ```
+
+Create a preset on the admin listener with this JSON body.
+
+```json
+{"name":"thumbnail","params":{"wid":300,"hei":300,"fit":"crop","fmt":"auto"}}
+```
+
+Use it at `/cdn/product.jpg?preset=thumbnail`. The `params` object uses the
+CDN query parameter names and accepts numbers or strings. PUT takes
+`{"params":{...}}` and replaces the complete parameter set while preserving
+the creator and creation time. Duplicate names return 409 and missing names
+return 404. Presets persist in Redis under `preset:<name>`. Each CDN request
+resolves the current definition before it checks the image cache.
 
 ### Cache purge (planned)
 

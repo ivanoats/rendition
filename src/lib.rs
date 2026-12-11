@@ -19,7 +19,7 @@ use cache::MokaTransformCache;
 use config::{AppConfig, StorageBackendKind};
 use embargo::{EmbargoEnforcer, RedisEmbargoStore};
 use metrics::Metrics;
-use preset::{NoopPresetStore, PresetStore};
+use preset::{NoopPresetStore, PresetStore, RedisPresetStore};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use storage::{LocalStorage, S3Storage, StorageBackend};
@@ -45,7 +45,7 @@ pub enum AppBuildError {
 /// Unit 2: `storage_backend` selects between the local filesystem and
 /// S3 adapters. Unit 3 wires the in-process transform cache and metrics.
 pub async fn build_app(config: &AppConfig) -> Result<Router, AppBuildError> {
-    build_app_with_presets(config, Arc::new(NoopPresetStore)).await
+    Ok(build_routers_with_presets(config, None, false).await?.0)
 }
 
 /// Build the same CDN router with the supplied store for named transform presets.
@@ -53,17 +53,19 @@ pub async fn build_app_with_presets(
     config: &AppConfig,
     presets: Arc<dyn PresetStore>,
 ) -> Result<Router, AppBuildError> {
-    Ok(build_routers_with_presets(config, presets, false).await?.0)
+    Ok(build_routers_with_presets(config, Some(presets), false)
+        .await?
+        .0)
 }
 
 /// Build the two separately bound routers, sharing the store and embargo cache.
 pub async fn build_routers(config: &AppConfig) -> Result<(Router, Option<Router>), AppBuildError> {
-    build_routers_with_presets(config, Arc::new(NoopPresetStore), true).await
+    build_routers_with_presets(config, None, true).await
 }
 
 async fn build_routers_with_presets(
     config: &AppConfig,
-    presets: Arc<dyn PresetStore>,
+    mut presets: Option<Arc<dyn PresetStore>>,
     serve_admin: bool,
 ) -> Result<(Router, Option<Router>), AppBuildError> {
     config.validate()?;
@@ -87,8 +89,11 @@ async fn build_routers_with_presets(
                 store.clone(),
                 config.embargo_cache_ttl(),
             ));
+            let redis_presets =
+                Arc::new(RedisPresetStore::new(store.clone(), config.max_dimension));
+            presets.get_or_insert_with(|| redis_presets.clone());
             if admin_enabled {
-                admin = Some(admin::router(config, store, enforcer.clone()).await?);
+                admin = Some(admin::router(config, store, enforcer.clone(), redis_presets).await?);
             }
             Some(enforcer)
         }
@@ -100,6 +105,7 @@ async fn build_routers_with_presets(
         }
     };
 
+    let presets = presets.unwrap_or_else(|| Arc::new(NoopPresetStore));
     let router = match config.storage_backend {
         StorageBackendKind::Local => {
             let storage = LocalStorage::new(&config.assets_path, config.local_timeout_ms);
