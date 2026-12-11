@@ -62,6 +62,7 @@ fn loads_with_only_required_defaults() {
         assert_eq!(cfg.cache_max_entries, 1000);
         assert_eq!(cfg.cache_ttl_seconds, 3600);
         assert_eq!(cfg.max_payload_bytes, 50 * 1024 * 1024);
+        assert_eq!(cfg.max_dimension, 8192);
         assert_eq!(cfg.rate_limit_rps, 100);
         assert_eq!(cfg.rate_limit_burst, 200);
         assert_eq!(cfg.rate_limit_key, RateLimitKey::PeerIp);
@@ -140,6 +141,21 @@ fn loads_admin_api_keys_as_comma_separated_list() {
 }
 
 // ---- Validation failures ---------------------------------------------------
+
+#[test]
+fn max_dimension_is_a_positive_libvips_dimension() {
+    with_env(&[("RENDITION_MAX_DIMENSION", "500")], || {
+        assert_eq!(AppConfig::load().unwrap().max_dimension, 500);
+    });
+    for invalid in ["0", "2147483648"] {
+        with_env(&[("RENDITION_MAX_DIMENSION", invalid)], || {
+            assert!(AppConfig::load()
+                .unwrap_err()
+                .to_string()
+                .contains("MAX_DIMENSION"));
+        });
+    }
+}
 
 #[test]
 fn s3_backend_without_bucket_fails() {

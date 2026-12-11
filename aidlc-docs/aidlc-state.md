@@ -3,7 +3,7 @@
 ## Project Information
 - **Project Type**: Brownfield
 - **Start Date**: 2026-04-09T00:00:00Z
-- **Current Stage**: CONSTRUCTION - Per-Unit Loop (Unit 3: Transform Cache — COMPLETED; Unit 2: S3 Storage Backend — PENDING)
+- **Current Stage**: CONSTRUCTION - Unit 4 complete. Unit 5 (Embargo + Admin API) is next.
 
 ## Workspace State
 - **Existing Code**: Yes
@@ -78,8 +78,15 @@
   - **Tests**: 67 lib tests passing (incl. 3 proptest invariants); 105 total across all suites
   - **Clippy**: clean (-D warnings)
   - **Artifacts**: aidlc-docs/construction/transform-cache/
-- [ ] Unit 4 - Transform Pipeline Enhancements - PENDING
+- [x] Unit 4 - Transform Pipeline Enhancements - COMPLETED (2026-12-11)
+  - [x] FR-15 - Automatic format negotiation with `fmt=auto`, per-format caching, and `Vary: Accept`.
+  - [x] FR-16 - Final-output sharpening with `sharp=1` and `unsharp=radius,sigma,amount,threshold`.
+  - [x] FR-17 - Watermark compositing from the source storage backend with five positions and adjustable opacity.
+  - [x] FR-18 (CDN) - Resolve named presets before cache lookup and apply explicit URL overrides. The default store is empty.
+  - [x] FR-19 - Content-aware smart crop with libvips attention detection, verified on off-center subjects in landscape and portrait images.
+  - [x] FR-22 - Stream MP4, WebM, and MOV from local storage or S3. Serve single byte ranges with HTTP 206 and report unsatisfiable ranges with HTTP 416. Image ranges use the final encoded variant.
+  - **Verification**: 175 default tests and 11 LocalStack tests passed. FFmpeg sought to 4.25 seconds over HTTP and decoded the same frame as the local MP4. Formatting, Clippy, and the build passed.
 - [ ] Unit 5 - Embargo + Admin API - PENDING
+  - [ ] FR-18 (management) - Persist named presets in Redis and expose authenticated preset CRUD.
 - [ ] Unit 6 - Middleware - PENDING
 - [ ] Unit 7 - Observability & Ops - PENDING
-- [ ] Units Generation - PENDING

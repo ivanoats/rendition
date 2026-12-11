@@ -9,6 +9,7 @@ repository = "https://github.com/ivanoats/rendition"
 [dependencies]
 axum = { version = "0.7", features = ["multipart"] }
 tokio = { version = "1", features = ["full", "test-util"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tower = "0.4"
 tower-http = { version = "0.5", features = ["trace", "cors", "fs"] }
 serde = { version = "1", features = ["derive"] }
@@ -20,6 +21,7 @@ thiserror = "1"
 envy = "0.4"
 url = { version = "2", features = ["serde"] }
 libvips = "1.7.3"
+mediatype = "0.23"
 # Unit 2 — S3 Storage Backend
 aws-config = { version = "1", default-features = false, features = ["rustls", "rt-tokio", "behavior-version-latest"] }
 aws-sdk-s3 = { version = "1", default-features = false, features = ["rustls", "rt-tokio", "behavior-version-latest"] }

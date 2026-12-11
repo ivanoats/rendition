@@ -24,9 +24,11 @@ use std::time::Duration;
 
 pub mod circuit_breaker;
 pub mod local;
+mod media;
 pub mod s3;
 
 pub use local::LocalStorage;
+pub use media::{ByteSelection, MediaRead};
 pub use s3::S3Storage;
 
 // ---------------------------------------------------------------------------
@@ -169,6 +171,22 @@ pub trait StorageBackend: Send + Sync {
     /// Return whether the asset exists, without downloading its body.
     fn exists(&self, path: &str) -> impl Future<Output = Result<bool, StorageError>> + Send;
 
+    /// Open a passthrough response. Backends with random access can stream just
+    /// the selection. The fallback reads one snapshot for both length and data.
+    fn open_media(
+        &self,
+        path: &str,
+        selection: ByteSelection,
+    ) -> impl Future<Output = Result<MediaRead, StorageError>> + Send {
+        async move {
+            let data = bytes::Bytes::from(self.get(path).await?.data);
+            let total = data.len() as u64;
+            let range = selection.resolve(total).unwrap_or(0..0);
+            let data = data.slice(range.start as usize..range.end as usize);
+            Ok(MediaRead::new(total, std::io::Cursor::new(data), None))
+        }
+    }
+
     /// Retrieve a byte range of the asset. Default implementation fetches
     /// the full asset and slices it; `S3Storage` overrides to pass the
     /// native `Range` header (ADR-0018).
@@ -244,7 +262,7 @@ pub(crate) fn compose_key(prefix: &str, path: &str) -> Result<String, StorageErr
 /// Infer a MIME type from the extension of a logical path.
 pub(crate) fn content_type_from_ext(path: &str) -> &'static str {
     let lower = path.to_lowercase();
-    match lower.rsplit('.').next().unwrap_or("") {
+    match lower.rsplit_once('.').map_or("", |(_, ext)| ext) {
         "jpg" | "jpeg" => "image/jpeg",
         "png" => "image/png",
         "webp" => "image/webp",

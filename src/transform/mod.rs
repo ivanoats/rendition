@@ -4,14 +4,24 @@
 //! format conversion, quality adjustment.  Built on libvips for fast,
 //! memory-efficient processing of large images.
 
+mod negotiate;
+mod query;
+mod sharpen;
+mod watermark;
+pub(crate) use negotiate::{negotiate_format, AutoFormats};
+pub(crate) use query::TransformQuery;
+pub use sharpen::UnsharpMask;
+pub use watermark::{LayerPosition, Watermark};
+
 use anyhow::{anyhow, Context};
 #[cfg(test)]
 use libvips::ops::BlackOptions;
 use libvips::{
     ops::{
-        self, ForeignHeifCompression, HeifsaveBufferOptions, JpegsaveBufferOptions, ResizeOptions,
+        self, ForeignHeifCompression, HeifsaveBufferOptions, HeifsaveTargetOptions,
+        JpegsaveBufferOptions, ResizeOptions,
     },
-    VipsApp, VipsImage,
+    VipsApp, VipsImage, VipsTarget,
 };
 use std::ffi::CString;
 use std::sync::OnceLock;
@@ -21,14 +31,15 @@ use std::sync::OnceLock;
 /// URL syntax mirrors Scene7 for easy migration:
 /// `/cdn/image.jpg?wid=800&hei=600&fit=crop&fmt=webp&qlt=85`
 #[derive(Debug, Clone, serde::Deserialize, Default)]
+#[serde(try_from = "TransformQuery")]
 pub struct TransformParams {
     /// Output width in pixels.
     pub wid: Option<u32>,
     /// Output height in pixels.
     pub hei: Option<u32>,
-    /// Fit mode: `crop`, `fit`, `stretch`, `fill`, `constrain` (default: `constrain`).
+    /// Fit mode: `crop`, `smart`, `stretch`, `fill`, or `constrain` (default).
     pub fit: Option<String>,
-    /// Output format: `webp`, `avif`, `jpeg`, `png` (default: `jpeg`).
+    /// Output format: `webp`, `avif`, `jpeg`, `png`, or `auto` (default: source format).
     pub fmt: Option<String>,
     /// Quality 1–100 for lossy formats (default: 85).
     pub qlt: Option<u8>,
@@ -38,9 +49,32 @@ pub struct TransformParams {
     pub rotate: Option<i32>,
     /// Flip axis: `h` (horizontal mirror), `v` (vertical mirror), `hv` (both).
     pub flip: Option<String>,
+    /// Apply the default unsharp mask with `sharp=1`.
+    pub sharp: bool,
+    /// Explicit radius, sigma, amount and threshold take precedence over the preset.
+    pub unsharp: Option<UnsharpMask>,
+    /// Overlay configured by the layer, layer_pos and layer_opacity query parameters.
+    pub watermark: Option<Watermark>,
 }
 
 impl TransformParams {
+    pub(crate) fn dimensions_within(&self, limit: u32) -> bool {
+        [self.wid, self.hei]
+            .into_iter()
+            .flatten()
+            .all(|n| (1..=limit).contains(&n))
+    }
+
+    pub(crate) fn visible_watermark(&self) -> Option<&Watermark> {
+        self.watermark.as_ref().filter(|mark| mark.visible())
+    }
+
+    fn sharpening(&self) -> Option<UnsharpMask> {
+        self.unsharp
+            .or_else(|| self.sharp.then(UnsharpMask::default))
+            .filter(UnsharpMask::is_active)
+    }
+
     /// Stable, canonical byte representation used for cache key derivation.
     ///
     /// All fields are serialised in **alphabetical order** using a dedicated
@@ -62,8 +96,12 @@ impl TransformParams {
             flip: &'a Option<String>,
             fmt: &'a Option<String>,
             hei: Option<u32>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            layer: Option<&'a Watermark>,
             qlt: Option<u8>,
             rotate: Option<i32>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            unsharp: Option<UnsharpMask>,
             wid: Option<u32>,
         }
 
@@ -73,8 +111,10 @@ impl TransformParams {
             flip: &self.flip,
             fmt: &self.fmt,
             hei: self.hei,
+            layer: self.visible_watermark(),
             qlt: self.qlt,
             rotate: self.rotate,
+            unsharp: self.sharpening(),
             wid: self.wid,
         })
         .ok()
@@ -98,18 +138,34 @@ pub(crate) fn ensure_vips() {
 // NULL pointer without checking — triggering an unrecoverable, non-unwinding
 // `SIGABRT` via Rust's UB checks.
 //
-// To avoid this we probe support before invoking the saver. The probe uses
-// `vips_foreign_find_save_buffer`, which is a pure capability check: it
-// returns the saver function name (non-null) if a saver exists for the
-// given suffix, or NULL otherwise. It does not invoke the saver itself,
-// so it cannot trigger the `new_byte_array` bug.
+// Check for a registered buffer saver before encoding. HEIF registration
+// alone does not guarantee that libheif has an AV1 encoder installed.
 
 /// Returns `true` if libvips on this host can save AVIF images.
 ///
 /// The result is cached after the first call.
 pub fn avif_supported() -> bool {
     static AVIF: OnceLock<bool> = OnceLock::new();
-    *AVIF.get_or_init(|| save_buffer_supported(".avif"))
+    *AVIF.get_or_init(|| {
+        // libvips can register only .heif/.heic for its buffer saver even when it encodes AV1.
+        if !save_buffer_supported(".heif") {
+            return false;
+        }
+        // A memory target reports a missing codec via Result without exposing a null buffer.
+        let probe = || {
+            let image = ops::black(8, 8)?;
+            let target = VipsTarget::new_to_memory()?;
+            ops::heifsave_target_with_opts(
+                &image,
+                &target,
+                &HeifsaveTargetOptions {
+                    compression: ForeignHeifCompression::Av1,
+                    ..Default::default()
+                },
+            )
+        };
+        probe().is_ok()
+    })
 }
 
 /// Returns `true` if libvips on this host can save WebP images.
@@ -150,28 +206,102 @@ pub async fn apply(
     params: TransformParams,
     original_content_type: &str,
 ) -> anyhow::Result<(Vec<u8>, &'static str)> {
+    apply_with_layer(source, params, original_content_type, None).await
+}
+
+/// Apply transforms with the encoded overlay bytes supplied by the caller.
+pub async fn apply_with_layer(
+    source: Vec<u8>,
+    params: TransformParams,
+    original_content_type: &str,
+    layer: Option<Vec<u8>>,
+) -> anyhow::Result<(Vec<u8>, &'static str)> {
+    anyhow::ensure!(
+        params.dimensions_within(i32::MAX as u32),
+        "invalid resize dimensions"
+    );
+    let formats = if params.fmt.as_deref() == Some("auto") {
+        Some(negotiate_format(&Default::default()).await)
+    } else {
+        None
+    };
+    let result = apply_for_request(source, params, original_content_type, formats, layer).await?;
+    Ok((result.data, result.content_type))
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("no acceptable output format")]
+pub(crate) struct NoAcceptableFormat;
+
+pub(crate) struct TransformedImage {
+    pub data: Vec<u8>,
+    pub content_type: &'static str,
+    pub params: TransformParams,
+    pub source_has_alpha: bool,
+}
+
+pub(crate) async fn apply_for_request(
+    source: Vec<u8>,
+    params: TransformParams,
+    original_content_type: &str,
+    formats: Option<AutoFormats>,
+    layer: Option<Vec<u8>>,
+) -> anyhow::Result<TransformedImage> {
     let original_content_type = original_content_type.to_owned();
-    tokio::task::spawn_blocking(move || apply_blocking(source, params, &original_content_type))
-        .await
-        .context("transform task panicked")?
+    tokio::task::spawn_blocking(move || {
+        apply_blocking(
+            source,
+            params,
+            &original_content_type,
+            formats,
+            layer.as_deref(),
+        )
+    })
+    .await
+    .context("transform task panicked")?
 }
 
 // ---- Core (synchronous) transform logic ------------------------------------
 
 fn apply_blocking(
     source: Vec<u8>,
-    params: TransformParams,
+    mut params: TransformParams,
     original_content_type: &str,
-) -> anyhow::Result<(Vec<u8>, &'static str)> {
+    formats: Option<AutoFormats>,
+    layer: Option<&[u8]>,
+) -> anyhow::Result<TransformedImage> {
     ensure_vips();
 
     let image = VipsImage::new_from_buffer(&source, "").context("failed to decode source image")?;
+    let source_has_alpha = image.image_hasalpha();
+    if let Some(formats) = formats {
+        params.fmt = Some(
+            formats
+                .for_source(source_has_alpha)
+                .ok_or(NoAcceptableFormat)?
+                .to_owned(),
+        );
+    }
 
     let image = apply_crop(image, &params)?;
     let image = apply_resize(image, &params)?;
+    let image = match params.visible_watermark() {
+        Some(mark) => mark.composite(image, layer.context("missing watermark bytes")?)?,
+        None => image,
+    };
     let image = apply_rotation(image, &params)?;
     let image = apply_flip(image, &params)?;
-    encode(image, &params, original_content_type)
+    let image = match params.sharpening() {
+        Some(mask) => mask.apply(image).context("unsharp mask failed")?,
+        None => image,
+    };
+    let (data, content_type) = encode(image, &params, original_content_type)?;
+    Ok(TransformedImage {
+        data,
+        content_type,
+        params,
+        source_has_alpha,
+    })
 }
 
 fn apply_crop(image: VipsImage, params: &TransformParams) -> anyhow::Result<VipsImage> {
@@ -201,9 +331,7 @@ fn apply_resize(image: VipsImage, params: &TransformParams) -> anyhow::Result<Vi
 
     match (params.wid, params.hei) {
         (None, None) => Ok(image),
-        // Single-dimension requests scale uniformly. Clamp to 1.0 so the
-        // default behaviour never upscales — callers must opt in to upscaling
-        // via an explicit fit mode (`fill`, `stretch`, `crop`).
+        // A single dimension defines no crop box. Preserve aspect ratio and only shrink.
         (Some(w), None) => {
             let scale = (w as f64 / orig_w).min(1.0);
             ops::resize(&image, scale).context("resize (width-only) failed")
@@ -232,20 +360,22 @@ fn apply_resize(image: VipsImage, params: &TransformParams) -> anyhow::Result<Vi
                     )
                     .context("resize (stretch) failed")
                 }
-                "crop" => {
-                    // Scale-to-cover, then centre-crop to exact dimensions.
-                    // Clamp the extract area to the scaled image bounds: if
-                    // ops::resize rounds down by even one pixel, an unclamped
-                    // extract_area would exceed bounds and error.
+                "crop" | "smart" => {
                     let scale = f64::max(w as f64 / orig_w, h as f64 / orig_h);
+                    let image = if fit == "smart" {
+                        smart_crop_to_aspect(image, w, h)?
+                    } else {
+                        image
+                    };
                     let scaled =
                         ops::resize(&image, scale).context("resize (crop scale) failed")?;
                     let scaled_w = scaled.get_width();
                     let scaled_h = scaled.get_height();
                     let crop_w = (w as i32).min(scaled_w);
                     let crop_h = (h as i32).min(scaled_h);
-                    let x = ((scaled_w - crop_w) / 2).max(0);
-                    let y = ((scaled_h - crop_h) / 2).max(0);
+                    // For a smart crop, only source-pixel rounding can leave excess here.
+                    let x = (scaled_w - crop_w) / 2;
+                    let y = (scaled_h - crop_h) / 2;
                     ops::extract_area(&scaled, x, y, crop_w, crop_h)
                         .context("resize (crop extract) failed")
                 }
@@ -266,6 +396,26 @@ fn apply_resize(image: VipsImage, params: &TransformParams) -> anyhow::Result<Vi
             }
         }
     }
+}
+
+/// Find the focal region before resizing so a small source never needs an
+/// enlarged panorama for attention analysis. Round the region outwards to
+/// retain enough pixels to cover the requested box at a uniform scale.
+fn smart_crop_to_aspect(image: VipsImage, width: u32, height: u32) -> anyhow::Result<VipsImage> {
+    anyhow::ensure!(
+        width > 0 && height > 0,
+        "smart crop dimensions must be positive"
+    );
+    let (width, height) = (u64::from(width), u64::from(height));
+    let source_w = image.get_width() as u64;
+    let source_h = image.get_height() as u64;
+    let crop_w = (source_h * width).div_ceil(height).min(source_w);
+    let crop_h = (source_w * height).div_ceil(width).min(source_h);
+    if (crop_w, crop_h) == (source_w, source_h) {
+        return Ok(image);
+    }
+    // The native smartcrop operation defaults to VIPS_INTERESTING_ATTENTION.
+    ops::smartcrop(&image, crop_w as i32, crop_h as i32).context("attention-based crop failed")
 }
 
 fn apply_rotation(image: VipsImage, params: &TransformParams) -> anyhow::Result<VipsImage> {
@@ -392,12 +542,54 @@ pub(crate) fn test_jpeg(w: i32, h: i32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::{prelude::*, test_runner::RngSeed};
 
     /// Decode `bytes` with libvips and return `(width, height)`.
     fn image_dims(bytes: &[u8]) -> (i32, i32) {
         ensure_vips();
         let img = VipsImage::new_from_buffer(bytes, "").expect("failed to decode output image");
         (img.get_width(), img.get_height())
+    }
+
+    fn resize_proptest_config() -> ProptestConfig {
+        let mut config = ProptestConfig::with_cases(64);
+        if config.rng_seed == RngSeed::Random {
+            config.rng_seed = RngSeed::Fixed(rand::random());
+        }
+        eprintln!("resize properties: PROPTEST_RNG_SEED={}", config.rng_seed);
+        config
+    }
+
+    proptest! {
+        #![proptest_config(resize_proptest_config())]
+        #[test]
+        fn output_dimensions_follow_the_fit_mode(
+            source_w in 1..=80i32, source_h in 1..=80i32,
+            w in 1..=64u32, h in 1..=64u32,
+        ) {
+            let input = test_jpeg(source_w, source_h);
+            let (width, height) = (w as i32, h as i32);
+            for fit in ["smart", "crop", "stretch", "fill", "constrain"] {
+                let params = TransformParams {
+                    wid: Some(w), hei: Some(h), fit: Some(fit.into()), fmt: Some("png".into()),
+                    ..Default::default()
+                };
+                let out = apply_blocking(input.clone(), params, "image/jpeg", None, None)
+                    .map_err(|err| TestCaseError::fail(format!("{fit}: {err:#}")))?;
+                let (out_w, out_h) = image_dims(&out.data);
+                match fit {
+                    "fill" => {
+                        prop_assert!(out_w >= width && out_h >= height);
+                        prop_assert!(out_w == width || out_h == height);
+                    }
+                    "constrain" => {
+                        prop_assert!(out_w <= width.min(source_w) && out_h <= height.min(source_h));
+                        prop_assert!((out_w, out_h) == (source_w, source_h) || out_w == width || out_h == height);
+                    }
+                    _ => prop_assert_eq!((out_w, out_h), (width, height), "fit={}", fit),
+                }
+            }
+        }
     }
 
     #[test]
@@ -424,6 +616,7 @@ mod tests {
             crop: Some("10,20,100,200".to_string()),
             rotate: Some(90),
             flip: Some("h".to_string()),
+            ..Default::default()
         };
         assert_eq!(p.wid, Some(800));
         assert_eq!(p.hei, Some(600));

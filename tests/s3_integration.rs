@@ -110,6 +110,19 @@ async fn put_fixture(endpoint: &str, bucket: &str, key: &str, body: &[u8], conte
         .expect("put_object");
 }
 
+fn cdn(storage: S3Storage) -> axum_test::TestServer {
+    use rendition::{api, cache::MokaTransformCache, metrics::Metrics};
+    use std::{sync::Arc, time::Duration};
+    axum_test::TestServer::new(api::router(api::AppState {
+        storage: Arc::new(storage),
+        presets: Arc::new(rendition::preset::NoopPresetStore),
+        max_dimension: rendition::config::AppConfig::default().max_dimension,
+        cache: Arc::new(MokaTransformCache::new(10, Duration::from_secs(60))),
+        metrics: Arc::new(Metrics::new()),
+    }))
+    .unwrap()
+}
+
 // ---------------------------------------------------------------------------
 // Tests — each one asserts a single acceptance criterion from the unit
 // ---------------------------------------------------------------------------
@@ -126,6 +139,86 @@ async fn get_fetches_existing_object() {
     assert_eq!(asset.data, body);
     assert_eq!(asset.size, body.len());
     assert_eq!(asset.content_type, "text/plain");
+}
+
+#[tokio::test]
+#[ignore = "requires LocalStack — run with `cargo test -- --ignored`"]
+async fn cdn_composites_a_watermark_from_the_same_bucket() {
+    use image::{ImageFormat, Rgb, RgbImage};
+    use std::io::Cursor;
+
+    let ep = endpoint().await;
+    let (bucket, storage) = fresh_bucket_and_storage().await;
+    let background = Rgb([10, 20, 30]);
+    let logo = Rgb([200, 150, 0]);
+    for (key, size, color) in [
+        ("product/base.png", 3, background),
+        ("brand/logo.png", 1, logo),
+    ] {
+        let mut png = Cursor::new(Vec::new());
+        RgbImage::from_pixel(size, size, color)
+            .write_to(&mut png, ImageFormat::Png)
+            .unwrap();
+        put_fixture(&ep, &bucket, key, png.get_ref(), "image/png").await;
+    }
+
+    let server = cdn(storage);
+    let response = server
+        .get("/cdn/product/base.png")
+        .add_query_param("layer", "brand/logo.png")
+        .await;
+    response.assert_status_ok();
+    let output = image::load_from_memory(response.as_bytes())
+        .unwrap()
+        .to_rgb8();
+    assert_eq!(*output.get_pixel(1, 1), logo);
+    assert_eq!(*output.get_pixel(0, 0), background);
+}
+
+#[tokio::test]
+#[ignore = "requires LocalStack — run with `cargo test -- --ignored`"]
+async fn cdn_serves_native_s3_video_ranges_with_the_complete_length() {
+    use axum::http::{header, HeaderValue, Method, StatusCode};
+    let ep = endpoint().await;
+    let (bucket, storage) = fresh_bucket_and_storage().await;
+    let data: Vec<u8> = (0..=255u8).cycle().take(4096).collect();
+    put_fixture(
+        &ep,
+        &bucket,
+        "video/show.mp4",
+        &data,
+        "application/octet-stream",
+    )
+    .await;
+    let server = cdn(storage);
+    let path = "/cdn/video/show.mp4";
+    let head = server.method(Method::HEAD, path).await;
+    head.assert_status_ok();
+    assert_eq!(head.headers()[header::CONTENT_LENGTH], "4096");
+    assert!(head.as_bytes().is_empty());
+    for (spec, first, end) in [("bytes=0-1023", 0, 1024), ("bytes=-37", 4059, 4096)] {
+        let res = server
+            .get(path)
+            .add_header(header::RANGE, HeaderValue::from_static(spec))
+            .await;
+        res.assert_status(StatusCode::PARTIAL_CONTENT);
+        assert_eq!(res.headers()[header::ACCEPT_RANGES], "bytes");
+        assert_eq!(res.headers()[header::CONTENT_TYPE], "video/mp4");
+        assert_eq!(
+            res.headers()[header::CONTENT_RANGE],
+            format!("bytes {first}-{}/4096", end - 1)
+        );
+        assert_eq!(res.as_bytes().as_ref(), &data[first..end]);
+    }
+    let res = server
+        .get(path)
+        .add_header(header::RANGE, HeaderValue::from_static("bytes=4096-"))
+        .await;
+    res.assert_status(StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(res.headers()[header::CONTENT_RANGE], "bytes */4096");
+    let full = server.get(path).await;
+    full.assert_status_ok();
+    assert_eq!(full.as_bytes().as_ref(), data.as_slice());
 }
 
 #[tokio::test]

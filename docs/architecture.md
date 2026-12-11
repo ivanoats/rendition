@@ -42,7 +42,7 @@ C4Context
 - Enforce asset embargoes before any storage I/O; return `HTTP 451` for blocked assets
 - Check the in-process LRU transform cache before invoking libvips
 - Retrieve original assets from a pluggable storage backend (S3 or local)
-- Apply a sequential image transform pipeline (crop → resize → sharpen → watermark → rotate → flip → encode)
+- Apply a sequential image transform pipeline (crop → resize → watermark → rotate → flip → sharpen → encode)
 - Serve the best format the client supports when `fmt=auto` is requested (`Vary: Accept`)
 - Set `Surrogate-Key` and `Cache-Control` headers so the CDN edge can cache and purge efficiently
 - Expose an authenticated admin API for embargo and preset management
@@ -67,7 +67,7 @@ C4Container
         Container(metrics, "Metrics Endpoint", "Rust · prometheus crate", "GET /metrics — Prometheus text format. Cache hits/misses, request latency histograms, storage errors, embargo rejections.")
         Container(embargo, "Embargo Enforcer", "Rust · src/embargo/", "Checks active embargo records for the requested asset path. In-process HashMap cache (10 s TTL) in front of the embargo store.")
         Container(cache, "Transform Cache", "Rust · moka · src/cache.rs", "Thread-safe LRU cache keyed on SHA-256(path + params). Bounded by RENDITION_CACHE_MAX_ENTRIES (default 1 000). TTL per entry.")
-        Container(pipeline, "Transform Pipeline", "Rust · libvips 8.x · src/transform/", "Decodes source bytes. Applies crop, resize, sharpen, watermark, rotate, flip in sequence. Encodes to target format. fmt=auto resolves via Accept header.")
+        Container(pipeline, "Transform Pipeline", "Rust · libvips 8.x · src/transform/", "Decodes source bytes. Applies crop, resize, watermark, rotate, flip, and sharpen in sequence. Encodes to target format. fmt=auto resolves via Accept header.")
         Container(storage_adapters, "Storage Adapters", "Rust · trait StorageBackend · src/storage/", "LocalStorage and S3Storage. S3Storage includes a circuit breaker (configurable threshold/cooldown). Chosen at startup via config.")
         Container(preset, "Preset Store", "Rust · src/preset/ · Redis", "Named transform presets. RedisPresetStore shares the ElastiCache connection pool with EmbargoStore.")
         Container(config, "Config Module", "Rust · src/config.rs · envy", "Reads all RENDITION_* env vars at startup via envy (ADR-0014). Validates required fields. Typed AppConfig injected into AppState.")
@@ -89,7 +89,7 @@ C4Container
     Rel(http, preset, "get(preset_name)?", "in-process async")
     Rel(embargo, embargo_store, "get_embargo(path) on cache miss", "Redis async")
     Rel(http, cache, "get(key) / put(key, bytes)", "in-process")
-    Rel(http, storage_adapters, "get(path) / get_range(path, range)", "async")
+    Rel(http, storage_adapters, "get(path) / open_media(path, selection)", "async")
     Rel(http, pipeline, "apply(bytes, params, accept)", "tokio::spawn_blocking")
     Rel(admin_api, idp_ext, "JWKS fetch (1 h cache)", "HTTPS")
     Rel(admin_api, embargo_store, "put/update/delete embargo", "Redis async")
@@ -116,7 +116,7 @@ C4Container
 | Observability | `TraceLayer` + `tracing` + `prometheus` crate `/metrics` + OTLP traces (ADR-0017) |
 | Format negotiation | `fmt=auto` resolves `Accept` header to concrete format before cache key computed (ADR-0011) |
 | CDN cache control | `Surrogate-Key: asset:<path>` + `Cache-Control` + `Vary: Accept` on CDN responses (ADR-0012) |
-| Video delivery | Custom `Range` header parsing; `S3Storage::get_range` passes range to `GetObject` (ADR-0018) |
+| Video delivery | The CDN resolves one byte range. `StorageBackend::open_media` streams local files by seek or uses a native ranged S3 `GetObject` (ADR-0018). |
 
 ---
 
@@ -150,14 +150,14 @@ C4Component
         Component(moka_cache, "cache::MokaTransformCache", "TransformCache impl", "moka::future::Cache<[u8;32], CachedResponse>. Bounded by max_capacity. Per-entry TTL. Thread-safe async API.")
         Component(cache_key, "cache::compute_key()", "fn → [u8; 32]", "SHA-256(asset_path bytes || canonical JSON of TransformParams). Canonical serialisation ensures parameter order does not affect cache hits.")
 
-        Component(storage_trait, "storage::StorageBackend", "pub trait", "get(path) → Result<Asset>. exists(path) → bool. get_range(path, range) → Result<Asset> — S3Storage overrides to pass Range to GetObject (ADR-0018). Send + Sync + 'static.")
+        Component(storage_trait, "storage::StorageBackend", "pub trait", "get and get_range return buffered assets. open_media returns the full length and streams the selected video bytes (ADR-0018). exists checks for an asset.")
         Component(local_storage, "storage::LocalStorage", "StorageBackend impl", "Resolves paths relative to root PathBuf. tokio::fs::read. MIME from extension.")
         Component(s3_storage, "storage::S3Storage", "StorageBackend impl", "aws-sdk-s3 GetObject / HeadObject. Circuit breaker (configurable threshold / cooldown). Credential chain: instance profile → env vars → shared config.")
         Component(circuit_breaker, "storage::CircuitBreaker", "pub struct", "Tracks consecutive S3 errors. Opens after threshold; auto-closes after cooldown. /health/ready reflects open state.")
 
-        Component(transform_params, "transform::TransformParams", "pub struct · Deserialize", "wid, hei, fit, fmt (including Auto variant), qlt, crop, rotate, flip, sharpening sigma, watermark path + opacity. All Option<T>.")
+        Component(transform_params, "transform::TransformParams", "pub struct · Deserialize", "wid, hei, fit, fmt (including Auto variant), qlt, crop, rotate, flip, sharp and unsharp mask settings, watermark path + opacity. All Option<T>.")
         Component(apply_fn, "transform::apply()", "pub async fn", "Resolves fmt=auto to concrete format via negotiate_format(). Wraps apply_blocking in spawn_blocking.")
-        Component(apply_blocking, "transform::apply_blocking()", "fn", "Pipeline: decode → crop → resize → sharpen → watermark → rotate → flip → encode. Returns (Vec<u8>, &'static str content_type).")
+        Component(apply_blocking, "transform::apply_blocking()", "fn", "Pipeline: decode → crop → resize → watermark → rotate → flip → sharpen → encode. Returns (Vec<u8>, &'static str content_type).")
 
         Component(health_handlers, "health_check / readiness_check", "async fn", "GET /health/live → 200 always. GET /health/ready → checks storage reachability and circuit breaker state.")
         Component(metrics_handler, "metrics::handler", "async fn", "Renders Prometheus text from global registry. rendition_cache_hits_total, rendition_cache_misses_total, rendition_transform_duration_seconds, rendition_embargo_rejections_total, rendition_storage_errors_total.")
@@ -174,7 +174,7 @@ C4Component
     Rel(serve_asset, embargo_enforcer, "check_embargo(path)", "")
     Rel(serve_asset, preset_store_trait, "get(preset_name)?", "")
     Rel(serve_asset, cache_trait, "get(key) / put(key, …)", "")
-    Rel(serve_asset, storage_trait, "get(path) / get_range(path, range)", "")
+    Rel(serve_asset, storage_trait, "get(path) / open_media(path, selection)", "")
     Rel(serve_asset, apply_fn, "apply(bytes, params, accept)", "")
     Rel(serve_asset, fmt_negotiator, "negotiates format for fmt=auto", "")
     Rel(cache_trait, cache_key, "uses", "")
@@ -315,17 +315,13 @@ flowchart LR
     CROP -- no --> E{wid or hei\nset?}
     D --> E
     E -- yes --> F{fit mode}
-    E -- no --> SHARP
+    E -- no --> WM
     F -- constrain\ndefault --> F1[ops::resize\nscale = min ratio]
     F -- crop --> F2[ops::resize max ratio\n+ extract_area center]
     F -- stretch\nfill --> F3[ops::resize\nindependent hscale/vscale]
-    F1 --> SHARP
-    F2 --> SHARP
-    F3 --> SHARP
-    SHARP{sharpening\nparam set?}
-    SHARP -- yes --> SH[ops::sharpen\nsigma]
-    SHARP -- no --> WM
-    SH --> WM
+    F1 --> WM
+    F2 --> WM
+    F3 --> WM
     WM{watermark\nparam set?}
     WM -- yes --> WMO[composite overlay\nwatermark + opacity]
     WM -- no --> G
@@ -335,8 +331,11 @@ flowchart LR
     G -- none --> I{flip\nparam set?}
     H --> I
     I -- h/v/hv --> J[ops::flip]
-    I -- none --> K{resolved\nformat}
-    J --> K
+    I -- none --> SHARP{sharpening enabled?}
+    J --> SHARP
+    SHARP -- yes --> SH[Apply unsharp mask]
+    SHARP -- no --> K{resolved\nformat}
+    SH --> K
     K -- AVIF --> M[heifsave_buffer\nAV1 + quality]
     K -- WebP --> L[webpsave_buffer\nwith quality]
     K -- PNG --> N[pngsave_buffer\nlossless]
@@ -384,6 +383,7 @@ classDiagram
         +get(path: &str) Future~Result~Asset~~
         +exists(path: &str) Future~bool~
         +get_range(path: &str, range: Range~u64~) Future~Result~Asset~~
+        +open_media(path: &str, selection: ByteSelection) Future~Result~MediaRead~~
     }
 
     class LocalStorage {

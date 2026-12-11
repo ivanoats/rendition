@@ -11,7 +11,8 @@
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-use super::{content_type_from_ext, Asset, StorageBackend, StorageError};
+use super::{content_type_from_ext, Asset, ByteSelection, MediaRead, StorageBackend, StorageError};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 /// Reads assets from a directory on the local filesystem.
 #[derive(Clone)]
@@ -32,6 +33,40 @@ impl LocalStorage {
 }
 
 impl StorageBackend for LocalStorage {
+    async fn open_media(
+        &self,
+        path: &str,
+        selection: ByteSelection,
+    ) -> Result<MediaRead, StorageError> {
+        let path = safe_join(&self.root, path)?;
+        let open = async {
+            let mut file = tokio::fs::File::open(path).await?;
+            let metadata = file.metadata().await?;
+            if !metadata.is_file() {
+                return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+            }
+            let total = metadata.len();
+            let range = selection.resolve(total).unwrap_or(0..0);
+            if range.start > 0 {
+                file.seek(std::io::SeekFrom::Start(range.start)).await?;
+            }
+            Ok(MediaRead::new(
+                total,
+                file.take(range.end - range.start),
+                Some(self.timeout),
+            ))
+        };
+        tokio::time::timeout(self.timeout, open)
+            .await
+            .map_err(|_| StorageError::Timeout { op: "open_media" })?
+            .map_err(|err| match err.kind() {
+                std::io::ErrorKind::NotFound => StorageError::NotFound,
+                _ => StorageError::Other {
+                    source: Box::new(err),
+                },
+            })
+    }
+
     async fn get(&self, path: &str) -> Result<Asset, StorageError> {
         let full_path = safe_join(&self.root, path)?;
         let content_type = content_type_from_ext(path).to_string();

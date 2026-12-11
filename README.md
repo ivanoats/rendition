@@ -50,8 +50,7 @@ That is a real Rendition URL. If it looks like a Scene7 URL, that is the point.
   flip (`flip`)
 - Unsharp mask (`unsharp`) and one-shot sharpening (`sharp=1`)
 - Watermark / compositing (`layer`, `layer_pos`, `layer_opacity`)
-- Named transform presets (`?preset=thumbnail`) — stored in Redis, managed via
-  the admin API
+- Named transform preset resolution (`?preset=thumbnail`) with per-request overrides
 
 ### Delivery
 
@@ -144,23 +143,35 @@ All parameters are optional. Unknown values fall back to documented defaults.
 
 | Parameter | Values | Default | Description |
 |---|---|---|---|
-| `wid` | 1–8192 | original | Output width in pixels |
-| `hei` | 1–8192 | original | Output height in pixels |
+| `wid` | 1–8192 by default | original | Output width in pixels |
+| `hei` | 1–8192 by default | original | Output height in pixels |
 | `fit` | `constrain` `crop` `stretch` `fill` `smart` | `constrain` | How to fit into the requested dimensions |
 
-`fit=smart` uses libvips `smartcrop` for content-aware focal-point cropping.
-`fit=crop` center-crops. `fit=constrain` preserves aspect ratio without
-cropping (default).
+For a square thumbnail, use `/cdn/runway/look-12.jpg?wid=200&hei=200&fit=smart`.
+Rendition uses the libvips attention detector to place the crop around visually
+prominent detail, then scales it to 200 × 200. An explicit `crop=x,y,w,h`
+limits the area searched. `fit=crop` centers the same-sized box geometrically.
+Both modes can enlarge a crop to fill the box. With just `wid` or `hei`, the
+image shrinks proportionally when needed. With neither, it keeps its size.
+
+`fit=constrain`, the default, fits the whole image inside the box. Widths and
+heights outside the configured range return HTTP 400, including values inherited
+from presets.
 
 ### Format and quality
 
 | Parameter | Values | Default | Description |
 |---|---|---|---|
-| `fmt` | `jpeg` `webp` `avif` `png` `auto` | `jpeg` | Output format. `auto` picks AVIF → WebP → JPEG based on `Accept` header. |
+| `fmt` | `jpeg` `webp` `avif` `png` `auto` | Source format when supported | Use `auto` to negotiate the output format from `Accept`. |
 | `qlt` | 1–100 | `85` | Quality for lossy formats |
 
-When `fmt=auto` is used, the response includes `Vary: Accept` so CDN edges
-cache format variants separately.
+`fmt=auto` honors the client's quality weights. For equal weights, Rendition
+prefers AVIF, then WebP, then PNG for sources with an alpha channel, then JPEG.
+AVIF and WebP require an explicit media type in `Accept` and an available
+encoder. With a missing or wildcard-only header, opaque images use JPEG and
+images with alpha use PNG. If no eligible format is acceptable, Rendition
+returns HTTP 406. Negotiated responses include `Vary: Accept` on cache hits
+and misses.
 
 ### Crop, rotate, flip
 
@@ -174,30 +185,73 @@ cache format variants separately.
 
 | Parameter | Values | Description |
 |---|---|---|
-| `sharp` | `1` | Apply default unsharp mask (equivalent to Scene7 `op_sharpen=1`) |
-| `unsharp` | `radius,sigma,amount,threshold` | Full unsharp mask control |
+| `sharp` | `0` or `1` | Enable the default mask with `sharp=1`, equivalent to `unsharp=0,0.5,3,2`. Defaults to off. |
+| `unsharp` | `radius,sigma,amount,threshold` | Apply a custom mask. Takes precedence when both parameters are present. |
+
+For example, `/cdn/photo.jpg?wid=800&unsharp=3,1.5,1,2` sharpens the
+resized image immediately before encoding. Radius is a whole number from 1 to
+100 output pixels on either side of the pixel being sharpened. A radius of 0 lets libvips choose
+the kernel size. Sigma controls the Gaussian blur width in pixels (0.000001–10).
+Threshold is the minimum contrast in CIELAB lightness units. Amount controls
+how strongly contrast above that threshold is amplified. Both accept values
+from 0 to 1,000,000. An amount of 0 disables sharpening.
+The alpha channel is preserved. Invalid settings return HTTP 400.
 
 ### Watermark / compositing
 
 | Parameter | Values | Description |
 |---|---|---|
-| `layer` | asset path | Path to overlay image (resolved from same storage backend) |
-| `layer_pos` | `center` `topleft` `topright` `bottomleft` `bottomright` | Overlay position |
-| `layer_opacity` | 0–100 | Overlay opacity percentage |
+| `layer` | relative asset path | Overlay image, relative to the root of the source asset’s storage backend |
+| `layer_pos` | `center` `topleft` `topright` `bottomleft` `bottomright` | Placement on the resized image. Defaults to `center`. |
+| `layer_opacity` | integer 0–100 | Percentage of the overlay’s own opacity. Defaults to `100`. A value of `0` skips the overlay. |
+
+For example, this request places a logo at the bottom right of an 800-pixel-wide image.
+
+```text
+/cdn/products/boot.jpg?wid=800&layer=brand/logo.png&layer_pos=bottomright&layer_opacity=60
+```
+
+Rendition draws the overlay at its native size after crop and resize. Any part
+outside the canvas is clipped. Rotation, flipping, and sharpening then apply to
+the composite. Invalid layer settings return HTTP 400. A missing visible
+overlay returns HTTP 404.
 
 ### Presets
 
 | Parameter | Values | Description |
 |---|---|---|
-| `preset` | preset name | Expand a named transform preset stored in Redis. Explicit URL params override preset defaults. |
+| `preset` | 1–64 ASCII letters, digits, or hyphens | Load named transform defaults before format negotiation and cache lookup. |
 
-**Example — product thumbnail with watermark:**
+Given a `thumbnail` preset with `wid=300&hei=300&fit=crop&fmt=auto`,
+`/cdn/products/boot.jpg?preset=thumbnail&wid=200` produces a 200 × 300 crop
+in a format the client accepts. Equivalent explicit URLs share the cached image.
+Watermark options can be overridden individually. An explicit `sharp=0` also
+disables a preset’s custom unsharp mask.
 
-```text
-/cdn/products/boot.jpg?preset=thumbnail&layer=assets/logo.png&layer_pos=bottomright&layer_opacity=60
-```
+Applications can supply a `PresetStore` through `build_app_with_presets`.
+The stock binary currently uses an empty store. Unknown names return HTTP 404,
+invalid names return HTTP 400, and a store failure returns HTTP 503.
 
 ---
+
+## HTTP byte-range delivery
+
+`GET /cdn/videos/show.mp4` streams the original file. MP4, WebM, and MOV
+use `video/mp4`, `video/webm`, and `video/quicktime` respectively. Image
+transforms and presets apply only to image requests.
+
+For a 4096-byte file, a request with `Range: bytes=0-1023` returns HTTP 206,
+`Content-Range: bytes 0-1023/4096`, and exactly 1024 bytes. Open-ended
+(`bytes=1024-`) and suffix (`bytes=-512`) requests are also supported.
+An end beyond the file is clipped. A malformed, unsatisfiable, or multiple
+byte range returns HTTP 416 with `Content-Range: bytes */4096`.
+
+Successful video and image responses advertise `Accept-Ranges: bytes`.
+Image offsets refer to the encoded result of the URL’s transforms and format
+negotiation. A regular GET returns the full representation with HTTP 200.
+HEAD returns the full response headers and an empty body. Requests with
+`If-Range` receive the full representation because the CDN currently emits
+no matching validator.
 
 ## Admin API
 
@@ -227,7 +281,7 @@ Embargoed assets return `HTTP 451 Unavailable For Legal Reasons` on the CDN
 path. The response body never includes the release date. The `Surrogate-Key`
 value returned by the create/delete endpoints can be used to issue a CDN purge.
 
-### Preset endpoints
+### Preset endpoints (planned for Unit 5)
 
 ```text
 POST   /admin/presets                Create a named preset
@@ -271,6 +325,7 @@ with a clear error if required variables are missing.
 | `RENDITION_CACHE_MAX_ENTRIES` | `1000` | Max transform cache entries (LRU eviction) |
 | `RENDITION_CACHE_TTL_SECONDS` | `3600` | Cache entry TTL |
 | `RENDITION_MAX_PAYLOAD_BYTES` | `52428800` | Max request/asset size (50 MB) |
+| `RENDITION_MAX_DIMENSION` | `8192` | Maximum requested width or height in pixels |
 | `RENDITION_RATE_LIMIT_RPS` | `100` | Per-IP requests per second |
 | `RENDITION_RATE_LIMIT_BURST` | `200` | Per-IP burst capacity |
 | `RENDITION_RATE_LIMIT_KEY` | `peer_ip` | `peer_ip` or `x_forwarded_for` |

@@ -13,10 +13,16 @@
 //! |-----------|-----------------------------------------------------------|-------------|
 //! | `wid`     | Output width (px)                                         | original    |
 //! | `hei`     | Output height (px)                                        | original    |
-//! | `fit`     | Fit mode: `crop` · `fit` · `stretch` · `constrain`       | `constrain` |
-//! | `fmt`     | Output format: `webp` · `avif` · `jpeg` · `png`          | original    |
+//! | `fit`     | Fit mode: `crop` · `smart` · `fill` · `stretch` · `constrain` | `constrain` |
+//! | `fmt`     | Output format: `auto` · `webp` · `avif` · `jpeg` · `png`  | original    |
 //! | `qlt`     | Quality 1–100 (lossy formats)                             | `85`        |
 //! | `crop`    | Pre-resize crop region `x,y,w,h`                          | none        |
+//! | `sharp`   | Apply the default unsharp mask with `1`                    | off         |
+//! | `unsharp` | Unsharp mask `radius,sigma,amount,threshold`               | none        |
+//! | `layer`   | Watermark asset path in the same backend                  | none        |
+//! | `layer_pos` | Center or corner placement                              | `center`    |
+//! | `layer_opacity` | Overlay opacity percentage                          | `100`       |
+//! | `preset` | Named transform defaults, overridden by explicit settings  | none        |
 //!
 //! ## Caching
 //!
@@ -27,9 +33,11 @@
 //!
 //! Cache hits and misses are tracked via [`AppState::metrics`].
 
+mod ranges;
+
 use axum::{
     extract::{Path, Query, State},
-    http::{header, HeaderValue, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
     routing::get,
     Router,
@@ -39,14 +47,17 @@ use std::sync::Arc;
 use crate::{
     cache::{self, CachedResponse, TransformCache},
     metrics::Metrics,
-    storage::{StorageBackend, StorageError},
-    transform::{self, TransformParams},
+    preset::{self, PresetStore},
+    storage::{content_type_from_ext, ByteSelection, StorageBackend, StorageError},
+    transform::{self, AutoFormats, TransformParams, TransformQuery},
 };
 
 /// Shared application state injected into every handler via axum's [`State`] extractor.
 #[derive(Clone)]
 pub struct AppState<S> {
     pub storage: Arc<S>,
+    pub presets: Arc<dyn PresetStore>,
+    pub max_dimension: u32,
     /// In-process transform cache — keyed on SHA-256 of (path, params).
     pub cache: Arc<dyn TransformCache>,
     /// Operational counters (cache hits/misses, etc.).
@@ -63,44 +74,144 @@ where
         .with_state(state)
 }
 
-/// Serve and optionally transform a media asset.
-///
-/// Pipeline (per component design C-07):
-/// 1. Compute cache key from `(path, params)`.
-/// 2. **Cache hit** → return cached bytes + record hit metric.
-/// 3. **Cache miss** → record miss metric, continue.
-/// 4. Fetch raw bytes from storage backend (→ 404 if missing).
-/// 5. Run the transform pipeline (→ 500 on failure).
-/// 6. Store the result in the cache.
-/// 7. Stream the result with the correct `Content-Type`.
+/// Vary belongs to the requesting URL, even when an explicit format shares its cached bytes.
 async fn serve_asset<S>(
     State(state): State<AppState<S>>,
     Path(asset_path): Path<String>,
-    Query(params): Query<TransformParams>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
 ) -> Response
 where
     S: StorageBackend,
 {
-    // ── Step 1: cache lookup ────────────────────────────────────────────────
-    let cache_key = cache::compute_cache_key(&asset_path, &params);
+    let selection = ranges::requested(&method, &headers);
+    let content_type = content_type_from_ext(&asset_path);
+    if content_type.starts_with("video/") {
+        return ranges::video(
+            state.storage.as_ref(),
+            &asset_path,
+            content_type,
+            selection,
+            &method,
+        )
+        .await;
+    }
+    let query = match Query::<TransformQuery>::try_from_uri(&uri) {
+        Ok(Query(query)) => query,
+        Err(err) => {
+            // A different parameter may be invalid even when fmt=auto is well formed.
+            let auto = url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+                .any(|(name, value)| name == "fmt" && value == "auto");
+            return with_vary(err.into_response(), auto);
+        }
+    };
 
-    if let Some(key) = &cache_key {
-        if let Some(cached) = state.cache.get(key) {
-            state.metrics.record_cache_hit();
-            return (
-                [(
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_static(cached.content_type),
-                )],
-                cached.data,
-            )
-                .into_response();
+    let defaults = match query.preset.as_deref() {
+        Some(name) => match preset_defaults(state.presets.as_ref(), name).await {
+            Ok(params) => params,
+            Err(err) => {
+                return with_vary(err.into_response(), query.fmt.as_deref() == Some("auto"))
+            }
+        },
+        None => TransformParams::default(),
+    };
+    let auto = query.fmt.as_deref().or(defaults.fmt.as_deref()) == Some("auto");
+    let response = match query.resolve(defaults) {
+        Ok(params) if !params.dimensions_within(state.max_dimension) => (
+            StatusCode::BAD_REQUEST,
+            format!("wid and hei must be between 1 and {}", state.max_dimension),
+        )
+            .into_response(),
+        Ok(params) => {
+            let formats = if auto {
+                Some(transform::negotiate_format(&headers).await)
+            } else {
+                None
+            };
+            serve_variant(&state, &asset_path, params, formats, selection).await
+        }
+        Err(message) => (StatusCode::BAD_REQUEST, message).into_response(),
+    };
+    with_vary(response, auto)
+}
+
+async fn preset_defaults(
+    store: &dyn PresetStore,
+    name: &str,
+) -> Result<TransformParams, (StatusCode, &'static str)> {
+    if !preset::valid_name(name) {
+        return Err((StatusCode::BAD_REQUEST, "invalid preset name"));
+    }
+    match store.get(name).await {
+        Ok(Some(params)) => Ok(params),
+        Ok(None) => Err((StatusCode::NOT_FOUND, "preset not found")),
+        Err(err) => {
+            tracing::error!(preset = name, "preset lookup failed: {err:#}");
+            Err((StatusCode::SERVICE_UNAVAILABLE, "preset store unavailable"))
         }
     }
+}
+
+fn with_vary(mut response: Response, auto: bool) -> Response {
+    if auto {
+        response
+            .headers_mut()
+            .append(header::VARY, HeaderValue::from_static("Accept"));
+    }
+    response
+}
+
+fn cached_variant(
+    cache: &dyn TransformCache,
+    path: &str,
+    params: &mut TransformParams,
+    formats: Option<AutoFormats>,
+) -> Option<CachedResponse> {
+    if let Some(formats) = formats {
+        if formats.opaque != formats.with_alpha {
+            // A previously requested explicit JPEG may have come from a transparent PNG.
+            // Only reuse a candidate if this request would select it for that same source.
+            for has_alpha in [false, true] {
+                if let Some(fmt) = formats.for_source(has_alpha) {
+                    params.fmt = Some(fmt.to_owned());
+                    let key = cache::compute_cache_key(path, params)?;
+                    if let Some(hit) = cache.get_for_alpha(&key, has_alpha) {
+                        return Some(hit);
+                    }
+                }
+            }
+            return None;
+        }
+        params.fmt = Some(formats.opaque?.to_owned());
+    }
+    cache.get(&cache::compute_cache_key(path, params)?)
+}
+
+impl IntoResponse for CachedResponse {
+    fn into_response(self) -> Response {
+        ranges::image(ByteSelection::All, self)
+    }
+}
+
+async fn serve_variant<S: StorageBackend>(
+    state: &AppState<S>,
+    asset_path: &str,
+    mut params: TransformParams,
+    formats: Option<AutoFormats>,
+    selection: ByteSelection,
+) -> Response {
+    if let Some(hit) = cached_variant(state.cache.as_ref(), asset_path, &mut params, formats) {
+        state.metrics.record_cache_hit();
+        return ranges::image(selection, hit);
+    }
     state.metrics.record_cache_miss();
+    if formats.is_some_and(|f| f.opaque.is_none() && f.with_alpha.is_none()) {
+        return (StatusCode::NOT_ACCEPTABLE, "no acceptable output format").into_response();
+    }
 
     // ── Step 2: storage fetch ───────────────────────────────────────────────
-    match state.storage.exists(&asset_path).await {
+    match state.storage.exists(asset_path).await {
         Ok(true) => {}
         Ok(false) => {
             return (
@@ -109,35 +220,45 @@ where
             )
                 .into_response();
         }
-        Err(err) => return storage_error_response(&asset_path, err),
+        Err(err) => return storage_error_response(asset_path, err),
     }
 
-    let asset = match state.storage.get(&asset_path).await {
+    let asset = match state.storage.get(asset_path).await {
         Ok(asset) => asset,
-        Err(err) => return storage_error_response(&asset_path, err),
+        Err(err) => return storage_error_response(asset_path, err),
+    };
+
+    let layer = if let Some(mark) = params.visible_watermark() {
+        match state.storage.get(mark.path()).await {
+            Ok(layer) => Some(layer.data),
+            Err(err) => return storage_error_response(mark.path(), err),
+        }
+    } else {
+        None
     };
 
     // ── Step 3: transform ───────────────────────────────────────────────────
-    match transform::apply(asset.data, params, &asset.content_type).await {
-        Ok((bytes, content_type)) => {
-            // Wrap in Bytes for zero-copy cloning into cache + response.
-            let data = bytes::Bytes::from(bytes);
-            // Store the successful response in the cache if we have a key.
-            if let Some(key) = cache_key {
-                state.cache.put(
+    match transform::apply_for_request(asset.data, params, &asset.content_type, formats, layer)
+        .await
+    {
+        Ok(image) => {
+            let response = CachedResponse {
+                data: image.data.into(),
+                content_type: image.content_type,
+            };
+            if let Some(key) = cache::compute_cache_key(asset_path, &image.params) {
+                state.cache.put_variant(
                     key,
-                    &asset_path,
-                    CachedResponse {
-                        data: data.clone(),
-                        content_type,
-                    },
+                    asset_path,
+                    image.params.visible_watermark().map(|mark| mark.path()),
+                    response.clone(),
+                    image.source_has_alpha,
                 );
             }
-            (
-                [(header::CONTENT_TYPE, HeaderValue::from_static(content_type))],
-                data,
-            )
-                .into_response()
+            ranges::image(selection, response)
+        }
+        Err(err) if err.is::<transform::NoAcceptableFormat>() => {
+            (StatusCode::NOT_ACCEPTABLE, "no acceptable output format").into_response()
         }
         Err(err) => {
             tracing::error!("transform error for {asset_path}: {err:#}");
@@ -240,6 +361,8 @@ mod tests {
     fn make_state(storage: MockStorage) -> AppState<MockStorage> {
         AppState {
             storage: Arc::new(storage),
+            presets: Arc::new(crate::preset::NoopPresetStore),
+            max_dimension: crate::config::default_max_dimension(),
             cache: Arc::new(MokaTransformCache::new(100, Duration::from_secs(3600))),
             metrics: Arc::new(Metrics::new()),
         }

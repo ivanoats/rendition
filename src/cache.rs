@@ -14,20 +14,13 @@
 //!
 //! # Path-based invalidation
 //!
-//! A secondary `path_index` maps each logical asset path to the set of cache
-//! keys that were derived from it.  This allows all cached variants of an
-//! asset (different widths, formats, etc.) to be invalidated atomically when
-//! the asset is embargoed or purged (Unit 5).
-//!
-//! An `eviction_listener` wired into the moka cache automatically removes
-//! evicted/expired keys from the path index, preventing the index from
-//! growing without bound.
+//! Each entry records its source and optional watermark. Moka invalidates entries
+//! derived from either asset, including variants currently awaiting eviction.
 
 use bytes::Bytes;
 use moka::sync::Cache as MokaCache;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::transform::TransformParams;
@@ -72,13 +65,44 @@ pub trait TransformCache: Send + Sync + 'static {
     /// Insert (or replace) an entry.
     ///
     /// `path` is the logical asset path (e.g. `"products/shoe.jpg"`).  It is
-    /// stored in a secondary index to enable [`invalidate_by_path`].
+    /// used by [`TransformCache::invalidate_by_path`].
     fn put(&self, key: CacheKey, path: &str, response: CachedResponse);
+
+    /// An alpha-dependent lookup requires metadata from the same source as the cached bytes.
+    fn get_for_alpha(&self, _key: &CacheKey, _source_has_alpha: bool) -> Option<CachedResponse> {
+        None
+    }
+
+    /// Store the source's alpha flag alongside a transformed response when supported.
+    fn put_with_alpha(
+        &self,
+        key: CacheKey,
+        path: &str,
+        response: CachedResponse,
+        _source_has_alpha: bool,
+    ) {
+        self.put(key, path, response);
+    }
+
+    /// Store a variant with its source and optional watermark dependency. Backends
+    /// supporting only single-asset invalidation can cache plain transforms.
+    fn put_variant(
+        &self,
+        key: CacheKey,
+        path: &str,
+        layer: Option<&str>,
+        response: CachedResponse,
+        source_has_alpha: bool,
+    ) {
+        if layer.is_none() {
+            self.put_with_alpha(key, path, response, source_has_alpha);
+        }
+    }
 
     /// Remove a single entry by key.  No-op if the key is not present.
     fn invalidate(&self, key: &CacheKey);
 
-    /// Remove **all** entries whose path matches `path`.
+    /// Remove all entries derived from `path` as a source or watermark.
     ///
     /// Used by the embargo system (Unit 5) when an asset is embargoed or
     /// released.  If no entries exist for the path this is a no-op.
@@ -89,67 +113,26 @@ pub trait TransformCache: Send + Sync + 'static {
     fn entry_count(&self) -> u64;
 }
 
-// ---------------------------------------------------------------------------
-// Reverse index: key → path mapping for eviction cleanup
-// ---------------------------------------------------------------------------
-
-/// Maps each cache key to its logical asset path so the eviction listener
-/// can remove evicted keys from `path_index`.
-type KeyToPath = Arc<Mutex<HashMap<CacheKey, String>>>;
-/// Maps each logical asset path to the set of cache keys derived from it.
-type PathIndex = Arc<Mutex<HashMap<String, HashSet<CacheKey>>>>;
-
-// ---------------------------------------------------------------------------
-// MokaTransformCache
-// ---------------------------------------------------------------------------
-
-/// [`moka`]-backed implementation of [`TransformCache`].
-///
-/// Uses a synchronous, bounded cache with per-entry time-to-live. An
-/// `eviction_listener` automatically cleans up the path index when entries
-/// are evicted by TTL, capacity, or explicit invalidation, preventing the
-/// index from growing without bound (Gemini + Copilot review feedback).
+/// Bounded transform cache with path-based invalidation across all input assets.
 pub struct MokaTransformCache {
-    inner: MokaCache<CacheKey, CachedResponse>,
-    path_index: PathIndex,
-    key_to_path: KeyToPath,
+    inner: MokaCache<CacheKey, Arc<CacheEntry>>,
+}
+
+struct CacheEntry {
+    response: CachedResponse,
+    source_has_alpha: Option<bool>,
+    path: String,
+    layer: Option<String>,
 }
 
 impl MokaTransformCache {
-    /// Create a new cache bounded to `max_capacity` entries, where each entry
-    /// expires `ttl` after insertion.
     pub fn new(max_capacity: u64, ttl: Duration) -> Self {
-        let path_index: PathIndex = Arc::new(Mutex::new(HashMap::new()));
-        let key_to_path: KeyToPath = Arc::new(Mutex::new(HashMap::new()));
-
-        // Wire the eviction listener so path_index stays in sync with the
-        // cache. This fires on TTL expiry, capacity eviction, and explicit
-        // invalidation.
-        let pi = Arc::clone(&path_index);
-        let kp = Arc::clone(&key_to_path);
-        let listener = move |key: Arc<CacheKey>, _val: CachedResponse, _cause| {
-            if let Ok(mut kp_guard) = kp.lock() {
-                if let Some(path) = kp_guard.remove(key.as_ref()) {
-                    if let Ok(mut pi_guard) = pi.lock() {
-                        if let Some(keys) = pi_guard.get_mut(&path) {
-                            keys.remove(key.as_ref());
-                            if keys.is_empty() {
-                                pi_guard.remove(&path);
-                            }
-                        }
-                    }
-                }
-            }
-        };
-
         Self {
             inner: MokaCache::builder()
                 .max_capacity(max_capacity)
                 .time_to_live(ttl)
-                .eviction_listener(listener)
+                .support_invalidation_closures()
                 .build(),
-            path_index,
-            key_to_path,
         }
     }
 
@@ -162,48 +145,75 @@ impl MokaTransformCache {
     pub(crate) fn run_pending_tasks(&self) {
         self.inner.run_pending_tasks();
     }
+
+    fn insert(
+        &self,
+        key: CacheKey,
+        path: &str,
+        layer: Option<&str>,
+        response: CachedResponse,
+        source_has_alpha: Option<bool>,
+    ) {
+        self.inner.insert(
+            key,
+            Arc::new(CacheEntry {
+                response,
+                source_has_alpha,
+                path: path.to_owned(),
+                layer: layer.map(str::to_owned),
+            }),
+        );
+    }
 }
 
 impl TransformCache for MokaTransformCache {
     fn get(&self, key: &CacheKey) -> Option<CachedResponse> {
-        self.inner.get(key)
+        self.inner.get(key).map(|entry| entry.response.clone())
+    }
+
+    fn get_for_alpha(&self, key: &CacheKey, source_has_alpha: bool) -> Option<CachedResponse> {
+        self.inner
+            .get(key)
+            .filter(|entry| entry.source_has_alpha == Some(source_has_alpha))
+            .map(|entry| entry.response.clone())
     }
 
     fn put(&self, key: CacheKey, path: &str, response: CachedResponse) {
-        self.inner.insert(key, response);
-        if let Ok(mut index) = self.path_index.lock() {
-            index.entry(path.to_owned()).or_default().insert(key);
-        }
-        if let Ok(mut kp) = self.key_to_path.lock() {
-            kp.insert(key, path.to_owned());
-        }
+        self.insert(key, path, None, response, None);
+    }
+
+    fn put_with_alpha(
+        &self,
+        key: CacheKey,
+        path: &str,
+        response: CachedResponse,
+        source_has_alpha: bool,
+    ) {
+        self.put_variant(key, path, None, response, source_has_alpha);
+    }
+
+    fn put_variant(
+        &self,
+        key: CacheKey,
+        path: &str,
+        layer: Option<&str>,
+        response: CachedResponse,
+        source_has_alpha: bool,
+    ) {
+        self.insert(key, path, layer, response, Some(source_has_alpha));
     }
 
     fn invalidate(&self, key: &CacheKey) {
         self.inner.invalidate(key);
-        // eviction_listener handles path_index + key_to_path cleanup.
     }
 
     fn invalidate_by_path(&self, path: &str) {
-        // Collect the keys to invalidate, then release the lock BEFORE
-        // calling `self.inner.invalidate`. moka fires the eviction listener
-        // synchronously inside `invalidate`, and the listener needs to
-        // acquire `path_index` — holding it here would deadlock.
-        let keys_to_remove: Vec<CacheKey> = {
-            let mut index = match self.path_index.lock() {
-                Ok(g) => g,
-                Err(_) => return,
-            };
-            index
-                .remove(path)
-                .map(|s| s.into_iter().collect())
-                .unwrap_or_default()
-        };
-        // Lock is released. Now invalidate each key — the eviction listener
-        // can safely acquire both locks.
-        for key in &keys_to_remove {
-            self.inner.invalidate(key);
-        }
+        let path = path.to_owned();
+        self.inner
+            .invalidate_entries_if(move |_, entry| {
+                entry.path == path || entry.layer.as_deref() == Some(path.as_str())
+            })
+            .expect("path invalidation enabled in MokaTransformCache::new");
     }
 
     fn entry_count(&self) -> u64 {
@@ -380,34 +390,31 @@ mod tests {
         cache.invalidate_by_path("does-not-exist.jpg");
     }
 
-    // -- Eviction listener cleans path_index --------------------------------
-
     #[test]
-    fn eviction_cleans_path_index_on_ttl_expiry() {
-        // Use a very short TTL so we can verify the eviction listener fires
-        // when entries expire (more deterministic than capacity-based).
-        let cache = MokaTransformCache::new(100, Duration::from_millis(50));
-
-        let key = cache_key("a.jpg", &params_with_wid(1));
-        cache.put(key, "a.jpg", sample_response());
-
-        // Verify the path index and key_to_path have the entry.
-        assert!(cache.path_index.lock().unwrap().contains_key("a.jpg"));
-        assert!(cache.key_to_path.lock().unwrap().contains_key(&key));
-
-        // Wait for TTL expiry.
-        thread::sleep(Duration::from_millis(150));
-
-        // Trigger eviction processing — moka checks TTL on get/insert/tasks.
-        assert!(cache.get(&key).is_none(), "entry should have expired");
-        cache.run_pending_tasks();
-
-        // The eviction listener should have cleaned both indexes.
-        let kp = cache.key_to_path.lock().unwrap();
-        assert!(
-            !kp.contains_key(&key),
-            "expired key should be removed from key_to_path"
+    fn purging_a_watermark_invalidates_only_dependent_variants() {
+        let cache = make_cache();
+        let plain = [1; 32];
+        let branded = [2; 32];
+        let second_source = [3; 32];
+        cache.put(plain, "photo", sample_response());
+        cache.put_variant(branded, "photo", Some("logo"), sample_response(), true);
+        cache.put_variant(
+            second_source,
+            "banner",
+            Some("logo"),
+            sample_response(),
+            false,
         );
+        cache.invalidate_by_path("logo");
+        assert!(cache.get(&plain).is_some());
+        assert!(cache.get_for_alpha(&branded, true).is_none());
+        assert!(cache.get(&second_source).is_none());
+
+        cache.put_variant(branded, "photo", Some("logo"), sample_response(), true);
+        assert!(cache.get(&branded).is_some());
+        cache.invalidate_by_path("photo");
+        assert!(cache.get(&branded).is_none());
+        assert!(cache.get(&plain).is_none());
     }
 
     // -- Bounded capacity (eviction) ----------------------------------------
