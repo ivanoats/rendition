@@ -6,6 +6,7 @@
 pub mod api;
 pub mod cache;
 pub mod config;
+pub mod embargo;
 pub mod metrics;
 pub mod preset;
 pub mod storage;

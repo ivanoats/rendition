@@ -34,12 +34,14 @@ rand = "0.9"
 bytes = "1"
 moka = { version = "0.12", features = ["sync"] }
 sha2 = "0.10"
+# Unit 5 — Embargo store
+chrono = { version = "0.4", features = ["serde"] }
+fred = { version = "10.1", default-features = false, features = ["i-keys", "i-scripts", "enable-native-tls"] }
 
 [dev-dependencies]
 axum-test = "14"
 tempfile = "3"
 proptest = "1"
 image = { version = "0.25", default-features = false, features = ["png"] }
-# Unit 2 — LocalStack integration tests
-testcontainers-modules = { version = "0.12", features = ["localstack"] }
+testcontainers-modules = { version = "0.12", features = ["localstack", "redis"] }
 uuid = { version = "1", features = ["v4"] }

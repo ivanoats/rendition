@@ -72,9 +72,9 @@ That is a real Rendition URL. If it looks like a Scene7 URL, that is the point.
   `RENDITION_S3_ENDPOINT` — no code changes needed
 - In-process LRU transform cache (`moka`) — configurable capacity and TTL;
   SHA-256 cache keys
-- Embargoed assets: hold back campaign images until a launch date; returns
-  `HTTP 451 Unavailable For Legal Reasons` (RFC 7725) — not `403` or `404`
-- Admin API on an isolated internal port (`127.0.0.1:3001`) — OIDC SSO
+- Redis-backed embargo records expire at the asset's release time. CDN enforcement
+  and HTTP 451 responses are planned for Unit 5.
+- Planned admin API on an isolated internal port (`127.0.0.1:3001`) — OIDC SSO
   (Okta, Azure AD, Google Workspace) or SHA-256 API key authentication
 - Prometheus `/metrics` endpoint and OpenTelemetry OTLP traces
 - Split health probes: `/health/live` (always 200) and `/health/ready`
@@ -253,9 +253,21 @@ HEAD returns the full response headers and an empty body. Requests with
 `If-Range` receive the full representation because the CDN currently emits
 no matching validator.
 
-## Admin API
+## Embargo storage
 
-The admin API runs on a separate internal listener (`127.0.0.1:3001` by default)
+`RedisEmbargoStore::connect` takes the Redis URL configured by
+`RENDITION_REDIS_URL`. The store saves one JSON record per exact asset path
+under `embargo:<asset_path>`. Creating or updating a record also sets its
+absolute expiry in Redis. CDN enforcement and the admin listener are pending.
+
+Run `docker compose up -d redis` to start a local Redis instance at
+`redis://127.0.0.1:6379` with append-only persistence on a named volume.
+Run `cargo test --locked --test redis_embargo -- --ignored` to exercise the
+adapter with isolated Redis containers.
+
+## Admin API (planned)
+
+The admin API design uses a separate internal listener (`127.0.0.1:3001` by default)
 and is never exposed via the public CDN port. All endpoints require
 authentication.
 
