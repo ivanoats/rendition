@@ -363,3 +363,189 @@ async fn malformed_or_miskeyed_records_surface_as_errors() {
         ));
     }
 }
+
+#[tokio::test]
+#[ignore = "requires a Redis testcontainer"]
+async fn admin_mutations_invalidate_cdn_cache_and_append_actor_and_snapshots() {
+    use sha2::{Digest, Sha256};
+    let redis = redis().await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("launch")).unwrap();
+    let path = "launch/clip.mp4";
+    std::fs::write(dir.path().join(path), b"video").unwrap();
+    let token = uuid::Uuid::new_v4().to_string();
+    let hash = hex::encode(Sha256::digest(token.as_bytes()));
+    let config = AppConfig {
+        redis_url: Some(redis_url(&redis).await),
+        redis_allow_plaintext: true,
+        assets_path: dir.path().into(),
+        admin_api_keys: vec![hash.clone()],
+        ..Default::default()
+    };
+    let (cdn, admin) = rendition::build_routers(&config).await.unwrap();
+    let cdn = TestServer::new(cdn).unwrap();
+    let admin = TestServer::new(admin.unwrap()).unwrap();
+    let collection = "/admin/embargoes";
+    let item = format!("{collection}/{path}");
+    let asset = format!("/cdn/{path}");
+    let auth = HeaderValue::from_str(&format!("Bearer {token}")).unwrap();
+    let create = serde_json::json!({"asset_path":path,"embargo_until":Utc::now()+TimeDelta::hours(1),"note":"launch"});
+    cdn.get(collection).await.assert_status_not_found();
+    admin.get(&asset).await.assert_status_not_found();
+    cdn.get(&asset).await.assert_status_ok(); // cache a negative decision
+    for req in [
+        admin.get(collection),
+        admin.get(&item),
+        admin.post(collection),
+        admin.put(&item),
+        admin.delete(&item),
+    ] {
+        req.await.assert_status(StatusCode::UNAUTHORIZED);
+    }
+    admin
+        .post(collection)
+        .add_header(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer invalid"),
+        )
+        .json(&create)
+        .await
+        .assert_status(StatusCode::UNAUTHORIZED);
+    let created = admin
+        .post(collection)
+        .add_header(header::AUTHORIZATION, auth.clone())
+        .json(&create)
+        .await;
+    created.assert_status(StatusCode::CREATED);
+    assert_eq!(created.headers()["surrogate-key"], "asset:launch/clip.mp4");
+    let request_id = created.headers()["x-request-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let first = created.json::<EmbargoRecord>();
+    assert_eq!(first.created_by, format!("api-key:{}", &hash[..16]));
+    cdn.get(&asset)
+        .await
+        .assert_status(StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS);
+    admin
+        .post(collection)
+        .add_header(header::AUTHORIZATION, auth.clone())
+        .json(&create)
+        .await
+        .assert_status(StatusCode::CONFLICT);
+    let changed = admin
+        .put(&item)
+        .add_header(header::AUTHORIZATION, auth.clone())
+        .json(&serde_json::json!({"note":null}))
+        .await
+        .json::<EmbargoRecord>();
+    assert_eq!(changed.created_at, first.created_at);
+    assert_eq!(changed.note, None);
+    assert_eq!(
+        admin
+            .get(&item)
+            .add_header(header::AUTHORIZATION, auth.clone())
+            .await
+            .json::<EmbargoRecord>(),
+        changed
+    );
+    assert_eq!(
+        admin
+            .get(collection)
+            .add_header(header::AUTHORIZATION, auth.clone())
+            .await
+            .json::<Vec<EmbargoRecord>>(),
+        [changed]
+    );
+    admin
+        .put(&item)
+        .add_header(header::AUTHORIZATION, auth.clone())
+        .json(&serde_json::json!({"created_by":"spoof"}))
+        .await
+        .assert_status_bad_request();
+    cdn.get(&asset)
+        .await
+        .assert_status(StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS);
+    let release = Utc::now() + TimeDelta::seconds(2);
+    admin
+        .put(&item)
+        .add_header(header::AUTHORIZATION, auth.clone())
+        .json(&serde_json::json!({"embargo_until": release}))
+        .await
+        .assert_status_ok();
+    let wait = (release - Utc::now()).to_std().unwrap_or_default();
+    tokio::time::sleep(wait + std::time::Duration::from_millis(10)).await;
+    cdn.get(&asset).await.assert_status_ok();
+    admin
+        .post(collection)
+        .add_header(header::AUTHORIZATION, auth.clone())
+        .json(&create)
+        .await
+        .assert_status(StatusCode::CREATED);
+    cdn.get(&asset)
+        .await
+        .assert_status(StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS);
+    let lifted = admin
+        .delete(&item)
+        .add_header(header::AUTHORIZATION, auth.clone())
+        .await;
+    lifted.assert_status(StatusCode::NO_CONTENT);
+    cdn.get(&asset).await.assert_status_ok();
+    admin
+        .delete(&item)
+        .add_header(header::AUTHORIZATION, auth.clone())
+        .await
+        .assert_status_not_found();
+    admin
+        .get(&item)
+        .add_header(header::AUTHORIZATION, auth)
+        .await
+        .assert_status_not_found();
+    assert_eq!(cli(&redis, &["XLEN", "embargo-audit"]).await, "5");
+    let events = cli(&redis, &["XRANGE", "embargo-audit", "-", "+"]).await;
+    for field in [
+        "create",
+        "update",
+        "delete",
+        path,
+        &request_id,
+        &first.created_by,
+        "before",
+        "after",
+    ] {
+        assert!(events.contains(field), "missing audit field {field}");
+    }
+    assert!(!events.contains(&token));
+}
+
+#[tokio::test]
+#[ignore = "requires a Redis testcontainer"]
+async fn admin_cannot_change_an_embargo_if_the_audit_append_fails() {
+    use sha2::{Digest, Sha256};
+    let redis = redis().await;
+    let token = uuid::Uuid::new_v4().to_string();
+    let config = AppConfig {
+        redis_url: Some(redis_url(&redis).await),
+        redis_allow_plaintext: true,
+        admin_api_keys: vec![hex::encode(Sha256::digest(token.as_bytes()))],
+        ..Default::default()
+    };
+    let (_, admin) = rendition::build_routers(&config).await.unwrap();
+    let admin = TestServer::new(admin.unwrap()).unwrap();
+    let path = "hold.mp4";
+    let store = connect(&redis).await;
+    store.put(record(path)).await.unwrap();
+    assert_eq!(
+        cli(&redis, &["SET", "embargo-audit", "wrong type"]).await,
+        "OK"
+    );
+    admin
+        .delete("/admin/embargoes/hold.mp4")
+        .add_header(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+        )
+        .await
+        .assert_status(StatusCode::SERVICE_UNAVAILABLE);
+    assert!(store.get(path).await.unwrap().is_some());
+}

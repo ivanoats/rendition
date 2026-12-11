@@ -6,6 +6,7 @@ mod store;
 use chrono::{DateTime, Utc};
 pub use enforcer::EmbargoEnforcer;
 use serde::{Deserialize, Deserializer, Serialize};
+pub(crate) use store::AuditActor;
 pub use store::RedisEmbargoStore;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

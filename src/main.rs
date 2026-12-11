@@ -5,7 +5,7 @@
 //! logic lives in the `rendition` library crate.
 
 use rendition::config::AppConfig;
-use std::process::ExitCode;
+use std::{future::IntoFuture, process::ExitCode};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 #[tokio::main]
@@ -32,7 +32,7 @@ async fn main() -> ExitCode {
     // Custom Debug impl on AppConfig redacts sensitive fields.
     tracing::info!("Loaded config: {config:?}");
 
-    let app = match rendition::build_app(&config).await {
+    let (cdn, admin) = match rendition::build_routers(&config).await {
         Ok(app) => app,
         Err(err) => {
             tracing::error!("failed to build application: {err}");
@@ -40,20 +40,23 @@ async fn main() -> ExitCode {
         }
     };
 
-    let bind_addr = config.bind_addr;
-    tracing::info!("Rendition CDN listening on {bind_addr}");
-
-    let listener = match tokio::net::TcpListener::bind(bind_addr).await {
-        Ok(l) => l,
-        Err(err) => {
-            tracing::error!("failed to bind {bind_addr}: {err}");
-            return ExitCode::from(1);
+    let result: std::io::Result<()> = async {
+        let public = tokio::net::TcpListener::bind(config.bind_addr).await?;
+        if let Some(admin) = admin {
+            let internal = tokio::net::TcpListener::bind(config.admin_bind_addr).await?;
+            tracing::info!(cdn = %public.local_addr()?, admin = %internal.local_addr()?, "Rendition listeners ready");
+            tokio::try_join!(axum::serve(public, cdn).into_future(), axum::serve(internal, admin).into_future())?;
+        } else {
+            tracing::info!(cdn = %public.local_addr()?, "Rendition CDN ready");
+            axum::serve(public, cdn).await?;
         }
-    };
-    if let Err(err) = axum::serve(listener, app).await {
-        tracing::error!("server terminated with error: {err}");
-        return ExitCode::from(1);
+        Ok(())
+    }.await;
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            tracing::error!(%err, "listener error");
+            ExitCode::FAILURE
+        }
     }
-
-    ExitCode::SUCCESS
 }

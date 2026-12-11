@@ -3,6 +3,7 @@
 //! Exposes [`build_app`] so the binary and integration tests can share
 //! the same router construction logic.
 
+mod admin;
 pub mod api;
 pub mod cache;
 pub mod config;
@@ -33,6 +34,8 @@ pub enum AppBuildError {
     S3(#[from] storage::StorageError),
     #[error("failed to initialise the embargo store: {0}")]
     Embargo(#[from] embargo::EmbargoStoreError),
+    #[error("failed to initialise admin API: {0}")]
+    Admin(#[from] anyhow::Error),
     #[error(transparent)]
     Config(#[from] config::ConfigError),
 }
@@ -50,16 +53,44 @@ pub async fn build_app_with_presets(
     config: &AppConfig,
     presets: Arc<dyn PresetStore>,
 ) -> Result<Router, AppBuildError> {
+    Ok(build_routers_with_presets(config, presets, false).await?.0)
+}
+
+/// Build the two separately bound routers, sharing the store and embargo cache.
+pub async fn build_routers(config: &AppConfig) -> Result<(Router, Option<Router>), AppBuildError> {
+    build_routers_with_presets(config, Arc::new(NoopPresetStore), true).await
+}
+
+async fn build_routers_with_presets(
+    config: &AppConfig,
+    presets: Arc<dyn PresetStore>,
+    serve_admin: bool,
+) -> Result<(Router, Option<Router>), AppBuildError> {
+    config.validate()?;
+    let admin_enabled =
+        serve_admin && (config.oidc.is_configured() || !config.admin_api_keys.is_empty());
+    if admin_enabled && config.redis_url.is_none() {
+        return Err(config::ConfigError::Validation(
+            "admin API requires RENDITION_REDIS_URL".into(),
+        )
+        .into());
+    }
+    let mut admin = None;
     let info_link = config.embargo_info_link()?;
     let embargo = match &config.redis_url {
         Some(url) => {
-            let store =
+            let store = Arc::new(
                 RedisEmbargoStore::connect_with_transport(url, config.redis_allow_plaintext)
-                    .await?;
-            Some(Arc::new(EmbargoEnforcer::new(
-                Arc::new(store),
+                    .await?,
+            );
+            let enforcer = Arc::new(EmbargoEnforcer::new(
+                store.clone(),
                 config.embargo_cache_ttl(),
-            )))
+            ));
+            if admin_enabled {
+                admin = Some(admin::router(config, store, enforcer.clone()).await?);
+            }
+            Some(enforcer)
         }
         None => {
             tracing::warn!(
@@ -79,7 +110,7 @@ pub async fn build_app_with_presets(
             wire_router(storage, config, presets, embargo, info_link)
         }
     };
-    Ok(router)
+    Ok((router, admin))
 }
 
 fn wire_router<S>(

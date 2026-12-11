@@ -92,7 +92,8 @@
   - [x] FR-11 / FR-14 (CDN) - Cache exact-path hits and misses for the configured TTL and recheck at release time. Enforce HTTP 451 before cached images, visible watermark composites, video, HEAD or range delivery. Failed refreshes preserve active holds and return HTTP 503 for unverified paths.
     - Verification passed for 184 default tests, 6 Redis tests and 11 LocalStack tests. Redis-backed CDN tests covered warm variants, release and extension. Formatting, Clippy and the build passed.
     - PR review added TLS by default for Redis, revalidation of expired replies and a shared failure result for concurrent cache lookups. Regression coverage includes 20 waiters on one failed refresh.
-  - [ ] FR-12 / FR-13 / FR-14 (management) - Add authenticated embargo endpoints, cache invalidation and mutation auditing.
+  - [x] FR-12 / FR-13 / FR-14 (management) - Create, inspect, list, update and lift embargoes on the separate admin listener. OIDC group or role checks and hashed service keys authenticate callers. Successful writes append Redis audit entries, emit structured events and invalidate the shared local CDN cache.
+    - 190 default tests, 8 Redis tests and 11 LocalStack tests passed. Coverage includes OIDC key rotation, shortening a cached hold and rejecting a mutation when the audit stream is unavailable. A live three-primary Redis Cluster test verified both HTTP listeners and all 12 audit entries across four assets.
   - [ ] FR-18 (management) - Persist named presets in Redis and expose authenticated preset CRUD.
 - [ ] Unit 6 - Middleware - PENDING
 - [ ] Unit 7 - Observability & Ops - PENDING

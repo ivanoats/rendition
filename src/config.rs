@@ -281,7 +281,7 @@ pub enum RateLimitKey {
 #[derive(Clone, Default, Deserialize)]
 pub struct OidcConfig {
     /// OIDC issuer URL (e.g. `https://company.okta.com/oauth2/default`).
-    pub oidc_issuer: Option<Url>,
+    pub oidc_issuer: Option<String>,
 
     /// Expected `aud` claim value (e.g. `rendition-admin`).
     pub oidc_audience: Option<String>,
@@ -494,10 +494,42 @@ impl AppConfig {
             ));
         }
 
-        // OIDC issuer and audience must come together.
-        if self.oidc.oidc_issuer.is_some() != self.oidc.oidc_audience.is_some() {
+        if let Some(issuer) = &self.oidc.oidc_issuer {
+            let url = Url::parse(issuer).map_err(|source| ConfigError::InvalidUrl {
+                field: "RENDITION_OIDC_ISSUER",
+                source,
+            })?;
+            if url.scheme() != "https"
+                || url.host().is_none()
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.query().is_some()
+                || url.fragment().is_some()
+            {
+                return Err(ConfigError::Validation(
+                    "RENDITION_OIDC_ISSUER must be an HTTPS issuer URL".into(),
+                ));
+            }
+        }
+        let fields = [
+            &self.oidc.oidc_issuer,
+            &self.oidc.oidc_audience,
+            &self.oidc.oidc_admin_group,
+        ];
+        if fields.iter().any(|f| f.is_some())
+            && !fields
+                .iter()
+                .all(|f| f.as_deref().is_some_and(|v| !v.trim().is_empty()))
+        {
+            return Err(ConfigError::Validation("RENDITION_OIDC_ISSUER, RENDITION_OIDC_AUDIENCE and RENDITION_OIDC_ADMIN_GROUP must be set together".into()));
+        }
+        if self
+            .admin_api_keys
+            .iter()
+            .any(|key| key.trim().len() != 64 || !key.trim().bytes().all(|c| c.is_ascii_hexdigit()))
+        {
             return Err(ConfigError::Validation(
-                "RENDITION_OIDC_ISSUER and RENDITION_OIDC_AUDIENCE must be set together".into(),
+                "RENDITION_ADMIN_API_KEYS requires hexadecimal SHA-256 digests".into(),
             ));
         }
 

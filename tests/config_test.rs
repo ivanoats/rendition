@@ -133,12 +133,15 @@ fn loads_with_redis_url() {
 #[test]
 fn loads_admin_api_keys_as_comma_separated_list() {
     with_env(
-        &[("RENDITION_ADMIN_API_KEYS", "abc123,def456,ghi789")],
+        &[(
+            "RENDITION_ADMIN_API_KEYS",
+            &["a".repeat(64), "b".repeat(64), "c".repeat(64)].join(","),
+        )],
         || {
             let cfg = AppConfig::load().expect("api keys should parse");
             assert_eq!(cfg.admin_api_keys.len(), 3);
-            assert_eq!(cfg.admin_api_keys[0], "abc123");
-            assert_eq!(cfg.admin_api_keys[2], "ghi789");
+            assert_eq!(cfg.admin_api_keys[0], "a".repeat(64));
+            assert_eq!(cfg.admin_api_keys[2], "c".repeat(64));
         },
     );
 }
@@ -310,17 +313,17 @@ fn debug_output_redacts_admin_api_keys() {
     with_env(
         &[(
             "RENDITION_ADMIN_API_KEYS",
-            "supersecretkey1,supersecretkey2",
+            &["a".repeat(64), "b".repeat(64)].join(","),
         )],
         || {
             let cfg = AppConfig::load().expect("config should load");
             let dbg = format!("{cfg:?}");
             assert!(
-                !dbg.contains("supersecretkey1"),
+                !dbg.contains(&"a".repeat(64)),
                 "Debug output must redact api keys; got: {dbg}"
             );
             assert!(
-                !dbg.contains("supersecretkey2"),
+                !dbg.contains(&"b".repeat(64)),
                 "Debug output must redact api keys; got: {dbg}"
             );
             assert!(
