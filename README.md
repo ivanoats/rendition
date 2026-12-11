@@ -143,13 +143,20 @@ All parameters are optional. Unknown values fall back to documented defaults.
 
 | Parameter | Values | Default | Description |
 |---|---|---|---|
-| `wid` | 1–8192 | original | Output width in pixels |
-| `hei` | 1–8192 | original | Output height in pixels |
+| `wid` | 1–8192 by default | original | Output width in pixels |
+| `hei` | 1–8192 by default | original | Output height in pixels |
 | `fit` | `constrain` `crop` `stretch` `fill` `smart` | `constrain` | How to fit into the requested dimensions |
 
-`fit=smart` uses libvips `smartcrop` for content-aware focal-point cropping.
-`fit=crop` center-crops. `fit=constrain` preserves aspect ratio without
-cropping (default).
+For a square thumbnail, use `/cdn/runway/look-12.jpg?wid=200&hei=200&fit=smart`.
+Rendition uses the libvips attention detector to place the crop around visually
+prominent detail, then scales it to 200 × 200. An explicit `crop=x,y,w,h`
+limits the area searched. `fit=crop` centers the same-sized box geometrically.
+Both modes can enlarge a crop to fill the box. With just `wid` or `hei`, the
+image shrinks proportionally when needed. With neither, it keeps its size.
+
+`fit=constrain`, the default, fits the whole image inside the box. Widths and
+heights outside the configured range return HTTP 400, including values inherited
+from presets.
 
 ### Format and quality
 
@@ -299,6 +306,7 @@ with a clear error if required variables are missing.
 | `RENDITION_CACHE_MAX_ENTRIES` | `1000` | Max transform cache entries (LRU eviction) |
 | `RENDITION_CACHE_TTL_SECONDS` | `3600` | Cache entry TTL |
 | `RENDITION_MAX_PAYLOAD_BYTES` | `52428800` | Max request/asset size (50 MB) |
+| `RENDITION_MAX_DIMENSION` | `8192` | Maximum requested width or height in pixels |
 | `RENDITION_RATE_LIMIT_RPS` | `100` | Per-IP requests per second |
 | `RENDITION_RATE_LIMIT_BURST` | `200` | Per-IP burst capacity |
 | `RENDITION_RATE_LIMIT_KEY` | `peer_ip` | `peer_ip` or `x_forwarded_for` |

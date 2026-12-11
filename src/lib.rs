@@ -53,11 +53,11 @@ pub async fn build_app_with_presets(
     let router = match config.storage_backend {
         StorageBackendKind::Local => {
             let storage = LocalStorage::new(&config.assets_path, config.local_timeout_ms);
-            wire_router(storage, cache, metrics, presets)
+            wire_router(storage, cache, metrics, presets, config.max_dimension)
         }
         StorageBackendKind::S3 => {
             let storage = S3Storage::new(&config.s3).await?;
-            wire_router(storage, cache, metrics, presets)
+            wire_router(storage, cache, metrics, presets, config.max_dimension)
         }
     };
     Ok(router)
@@ -68,6 +68,7 @@ fn wire_router<S>(
     cache: Arc<dyn cache::TransformCache>,
     metrics: Arc<Metrics>,
     presets: Arc<dyn PresetStore>,
+    max_dimension: u32,
 ) -> Router
 where
     S: StorageBackend + Clone + Send + Sync + 'static,
@@ -77,6 +78,7 @@ where
         presets,
         cache,
         metrics,
+        max_dimension,
     };
     Router::new()
         .route("/health", get(health_check))

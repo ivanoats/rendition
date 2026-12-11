@@ -13,7 +13,7 @@
 //! |-----------|-----------------------------------------------------------|-------------|
 //! | `wid`     | Output width (px)                                         | original    |
 //! | `hei`     | Output height (px)                                        | original    |
-//! | `fit`     | Fit mode: `crop` · `fit` · `stretch` · `constrain`       | `constrain` |
+//! | `fit`     | Fit mode: `crop` · `smart` · `fill` · `stretch` · `constrain` | `constrain` |
 //! | `fmt`     | Output format: `auto` · `webp` · `avif` · `jpeg` · `png`  | original    |
 //! | `qlt`     | Quality 1–100 (lossy formats)                             | `85`        |
 //! | `crop`    | Pre-resize crop region `x,y,w,h`                          | none        |
@@ -55,6 +55,7 @@ use crate::{
 pub struct AppState<S> {
     pub storage: Arc<S>,
     pub presets: Arc<dyn PresetStore>,
+    pub max_dimension: u32,
     /// In-process transform cache — keyed on SHA-256 of (path, params).
     pub cache: Arc<dyn TransformCache>,
     /// Operational counters (cache hits/misses, etc.).
@@ -102,6 +103,11 @@ where
     };
     let auto = query.fmt.as_deref().or(defaults.fmt.as_deref()) == Some("auto");
     let response = match query.resolve(defaults) {
+        Ok(params) if !params.dimensions_within(state.max_dimension) => (
+            StatusCode::BAD_REQUEST,
+            format!("wid and hei must be between 1 and {}", state.max_dimension),
+        )
+            .into_response(),
         Ok(params) => {
             let formats = auto.then(|| transform::negotiate_format(&headers));
             serve_variant(&state, &asset_path, params, formats).await
@@ -343,6 +349,7 @@ mod tests {
         AppState {
             storage: Arc::new(storage),
             presets: Arc::new(crate::preset::NoopPresetStore),
+            max_dimension: crate::config::default_max_dimension(),
             cache: Arc::new(MokaTransformCache::new(100, Duration::from_secs(3600))),
             metrics: Arc::new(Metrics::new()),
         }

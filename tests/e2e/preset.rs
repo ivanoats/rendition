@@ -26,12 +26,46 @@ async fn server_with_store(store: Arc<TestStore>) -> (TempDir, TestServer) {
     super::write_edge_fixture(&dir);
     let config = AppConfig {
         assets_path: dir.path().into(),
+        max_dimension: 64,
         ..Default::default()
     };
     let app = rendition::build_app_with_presets(&config, store)
         .await
         .unwrap();
     (dir, TestServer::new(app).unwrap())
+}
+
+#[tokio::test]
+async fn smart_crop_checks_resolved_dimensions_before_fetching_assets() {
+    let store = Arc::new(TestStore::default());
+    *store.thumbnail.lock().unwrap() = Some(TransformParams {
+        wid: Some(65),
+        hei: Some(20),
+        fit: Some("smart".into()),
+        fmt: Some("auto".into()),
+        ..Default::default()
+    });
+    let (_dir, server) = server_with_store(store).await;
+    for (key, value) in [("preset", "thumbnail"), ("wid", "0"), ("hei", "65")] {
+        let rejected = server
+            .get("/cdn/missing.png")
+            .add_query_params([("fit", "smart"), (key, value)])
+            .await;
+        rejected.assert_status(StatusCode::BAD_REQUEST);
+    }
+    let accepted = server
+        .get("/cdn/edges.png")
+        .add_query_params([("preset", "thumbnail"), ("wid", "64")])
+        .add_header(header::ACCEPT, HeaderValue::from_static("image/png"))
+        .await;
+    accepted.assert_status_ok();
+    assert_eq!(accepted.headers()[header::VARY], "Accept");
+    assert_eq!(
+        image::load_from_memory(accepted.as_bytes())
+            .unwrap()
+            .dimensions(),
+        (64, 20)
+    );
 }
 
 #[tokio::test]

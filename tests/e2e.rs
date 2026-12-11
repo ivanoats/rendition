@@ -454,6 +454,49 @@ async fn cdn_resizes_with_crop_fit() {
     assert_eq!(resp.status_code(), StatusCode::OK);
 }
 
+#[tokio::test]
+async fn smart_crop_keeps_an_off_center_subject_in_landscape_and_portrait_thumbnails() {
+    use image::{Rgb, RgbImage};
+    let (dir, server) = setup().await;
+    let landscape = RgbImage::from_fn(300, 100, |x, y| {
+        let dx = x as i32 - 250;
+        let dy = y as i32 - 50;
+        if dx * dx + dy * dy <= 18 * 18 {
+            Rgb([235, 35, 15])
+        } else {
+            Rgb([100, 100, 100])
+        }
+    });
+    let portrait = image::imageops::rotate90(&landscape);
+    for (file, source) in [("landscape.png", landscape), ("portrait.png", portrait)] {
+        source.save(dir.path().join(file)).unwrap();
+        for fit in ["crop", "smart"] {
+            let response = server
+                .get(&format!("/cdn/{file}"))
+                .add_query_params([("wid", "50"), ("hei", "50"), ("fit", fit)])
+                .await;
+            response.assert_status_ok();
+            let thumbnail = image::load_from_memory(response.as_bytes())
+                .unwrap()
+                .to_rgb8();
+            assert_eq!(thumbnail.dimensions(), (50, 50), "{file} {fit}");
+            let subject_pixels = thumbnail
+                .pixels()
+                .filter(|p| p[0] > 180 && p[1] < 60)
+                .count();
+            if fit == "smart" {
+                // At half scale the disc covers about 250 pixels; tolerate resampling at its edge.
+                assert!(
+                    subject_pixels >= 220,
+                    "{file} kept {subject_pixels} subject pixels"
+                );
+            } else {
+                assert_eq!(subject_pixels, 0, "{file} center crop");
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Quality
 // ---------------------------------------------------------------------------

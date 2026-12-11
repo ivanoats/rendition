@@ -76,6 +76,10 @@ pub struct AppConfig {
     #[serde(default = "default_max_payload_bytes")]
     pub max_payload_bytes: u64,
 
+    /// Maximum width or height in a transform request, in pixels.
+    #[serde(default = "default_max_dimension")]
+    pub max_dimension: u32,
+
     /// Per-IP rate limit (requests per second).
     #[serde(default = "default_rate_limit_rps")]
     pub rate_limit_rps: u32,
@@ -304,6 +308,7 @@ impl Default for AppConfig {
             cache_max_entries: default_cache_max_entries(),
             cache_ttl_seconds: default_cache_ttl_seconds(),
             max_payload_bytes: default_max_payload_bytes(),
+            max_dimension: default_max_dimension(),
             rate_limit_rps: default_rate_limit_rps(),
             rate_limit_burst: default_rate_limit_burst(),
             rate_limit_key: RateLimitKey::default(),
@@ -340,6 +345,10 @@ fn default_cache_max_entries() -> u64 {
 
 fn default_cache_ttl_seconds() -> u64 {
     3600
+}
+
+pub(crate) fn default_max_dimension() -> u32 {
+    8192
 }
 
 fn default_max_payload_bytes() -> u64 {
@@ -481,6 +490,13 @@ impl AppConfig {
             ));
         }
 
+        if self.max_dimension == 0 || self.max_dimension > i32::MAX as u32 {
+            return Err(ConfigError::Validation(format!(
+                "RENDITION_MAX_DIMENSION must be between 1 and {}",
+                i32::MAX
+            )));
+        }
+
         // Payload limit must be at least 1 KiB to allow a real request body.
         if self.max_payload_bytes < 1024 {
             return Err(ConfigError::Validation(
@@ -541,6 +557,7 @@ impl fmt::Debug for AppConfig {
             .field("cache_max_entries", &self.cache_max_entries)
             .field("cache_ttl_seconds", &self.cache_ttl_seconds)
             .field("max_payload_bytes", &self.max_payload_bytes)
+            .field("max_dimension", &self.max_dimension)
             .field("rate_limit_rps", &self.rate_limit_rps)
             .field("rate_limit_burst", &self.rate_limit_burst)
             .field("rate_limit_key", &self.rate_limit_key)
