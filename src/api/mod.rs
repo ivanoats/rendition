@@ -22,6 +22,7 @@
 //! | `layer`   | Watermark asset path in the same backend                  | none        |
 //! | `layer_pos` | Center or corner placement                              | `center`    |
 //! | `layer_opacity` | Overlay opacity percentage                          | `100`       |
+//! | `preset` | Named transform defaults, overridden by explicit settings  | none        |
 //!
 //! ## Caching
 //!
@@ -44,14 +45,16 @@ use std::sync::Arc;
 use crate::{
     cache::{self, CachedResponse, TransformCache},
     metrics::Metrics,
+    preset::{self, PresetStore},
     storage::{StorageBackend, StorageError},
-    transform::{self, AutoFormats, TransformParams},
+    transform::{self, AutoFormats, TransformParams, TransformQuery},
 };
 
 /// Shared application state injected into every handler via axum's [`State`] extractor.
 #[derive(Clone)]
 pub struct AppState<S> {
     pub storage: Arc<S>,
+    pub presets: Arc<dyn PresetStore>,
     /// In-process transform cache — keyed on SHA-256 of (path, params).
     pub cache: Arc<dyn TransformCache>,
     /// Operational counters (cache hits/misses, etc.).
@@ -78,23 +81,55 @@ async fn serve_asset<S>(
 where
     S: StorageBackend,
 {
-    let (mut response, vary) = match Query::<TransformParams>::try_from_uri(&uri) {
-        Ok(Query(params)) => {
-            let auto = params.fmt.as_deref() == Some("auto");
-            let formats = auto.then(|| transform::negotiate_format(&headers));
-            (
-                serve_variant(&state, &asset_path, params, formats).await,
-                auto,
-            )
-        }
+    let query = match Query::<TransformQuery>::try_from_uri(&uri) {
+        Ok(Query(query)) => query,
         Err(err) => {
             // A different parameter may be invalid even when fmt=auto is well formed.
             let auto = url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
                 .any(|(name, value)| name == "fmt" && value == "auto");
-            (err.into_response(), auto)
+            return with_vary(err.into_response(), auto);
         }
     };
-    if vary {
+
+    let defaults = match query.preset.as_deref() {
+        Some(name) => match preset_defaults(state.presets.as_ref(), name).await {
+            Ok(params) => params,
+            Err(err) => {
+                return with_vary(err.into_response(), query.fmt.as_deref() == Some("auto"))
+            }
+        },
+        None => TransformParams::default(),
+    };
+    let auto = query.fmt.as_deref().or(defaults.fmt.as_deref()) == Some("auto");
+    let response = match query.resolve(defaults) {
+        Ok(params) => {
+            let formats = auto.then(|| transform::negotiate_format(&headers));
+            serve_variant(&state, &asset_path, params, formats).await
+        }
+        Err(message) => (StatusCode::BAD_REQUEST, message).into_response(),
+    };
+    with_vary(response, auto)
+}
+
+async fn preset_defaults(
+    store: &dyn PresetStore,
+    name: &str,
+) -> Result<TransformParams, (StatusCode, &'static str)> {
+    if !preset::valid_name(name) {
+        return Err((StatusCode::BAD_REQUEST, "invalid preset name"));
+    }
+    match store.get(name).await {
+        Ok(Some(params)) => Ok(params),
+        Ok(None) => Err((StatusCode::NOT_FOUND, "preset not found")),
+        Err(err) => {
+            tracing::error!(preset = name, "preset lookup failed: {err:#}");
+            Err((StatusCode::SERVICE_UNAVAILABLE, "preset store unavailable"))
+        }
+    }
+}
+
+fn with_vary(mut response: Response, auto: bool) -> Response {
+    if auto {
         response
             .headers_mut()
             .append(header::VARY, HeaderValue::from_static("Accept"));
@@ -307,6 +342,7 @@ mod tests {
     fn make_state(storage: MockStorage) -> AppState<MockStorage> {
         AppState {
             storage: Arc::new(storage),
+            presets: Arc::new(crate::preset::NoopPresetStore),
             cache: Arc::new(MokaTransformCache::new(100, Duration::from_secs(3600))),
             metrics: Arc::new(Metrics::new()),
         }

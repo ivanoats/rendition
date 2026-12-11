@@ -7,6 +7,7 @@ pub mod api;
 pub mod cache;
 pub mod config;
 pub mod metrics;
+pub mod preset;
 pub mod storage;
 pub mod transform;
 
@@ -15,6 +16,7 @@ use axum::{routing::get, Json, Router};
 use cache::MokaTransformCache;
 use config::{AppConfig, StorageBackendKind};
 use metrics::Metrics;
+use preset::{NoopPresetStore, PresetStore};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use storage::{LocalStorage, S3Storage, StorageBackend};
@@ -34,6 +36,14 @@ pub enum AppBuildError {
 /// Unit 2: `storage_backend` selects between the local filesystem and
 /// S3 adapters. Unit 3 wires the in-process transform cache and metrics.
 pub async fn build_app(config: &AppConfig) -> Result<Router, AppBuildError> {
+    build_app_with_presets(config, Arc::new(NoopPresetStore)).await
+}
+
+/// Build the same CDN router with the supplied store for named transform presets.
+pub async fn build_app_with_presets(
+    config: &AppConfig,
+    presets: Arc<dyn PresetStore>,
+) -> Result<Router, AppBuildError> {
     let cache = Arc::new(MokaTransformCache::new(
         config.cache_max_entries,
         config.cache_ttl(),
@@ -43,11 +53,11 @@ pub async fn build_app(config: &AppConfig) -> Result<Router, AppBuildError> {
     let router = match config.storage_backend {
         StorageBackendKind::Local => {
             let storage = LocalStorage::new(&config.assets_path, config.local_timeout_ms);
-            wire_router(storage, cache, metrics)
+            wire_router(storage, cache, metrics, presets)
         }
         StorageBackendKind::S3 => {
             let storage = S3Storage::new(&config.s3).await?;
-            wire_router(storage, cache, metrics)
+            wire_router(storage, cache, metrics, presets)
         }
     };
     Ok(router)
@@ -57,12 +67,14 @@ fn wire_router<S>(
     storage: S,
     cache: Arc<dyn cache::TransformCache>,
     metrics: Arc<Metrics>,
+    presets: Arc<dyn PresetStore>,
 ) -> Router
 where
     S: StorageBackend + Clone + Send + Sync + 'static,
 {
     let state = AppState {
         storage: Arc::new(storage),
+        presets,
         cache,
         metrics,
     };

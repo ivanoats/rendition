@@ -82,7 +82,9 @@
   - [x] FR-15 - Automatic format negotiation with `fmt=auto`, per-format caching, and `Vary: Accept`.
   - [x] FR-16 - Final-output sharpening with `sharp=1` and `unsharp=radius,sigma,amount,threshold`.
   - [x] FR-17 - Watermark compositing from the source storage backend with five positions and adjustable opacity.
-  - [ ] Preset resolution, smart crop, and HTTP byte-range delivery.
+  - [x] FR-18 (CDN) - Resolve named presets before cache lookup and apply explicit URL overrides. The default store is empty.
+  - [ ] Smart crop and HTTP byte-range delivery.
 - [ ] Unit 5 - Embargo + Admin API - PENDING
+  - [ ] FR-18 (management) - Persist named presets in Redis and expose authenticated preset CRUD.
 - [ ] Unit 6 - Middleware - PENDING
 - [ ] Unit 7 - Observability & Ops - PENDING

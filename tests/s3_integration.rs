@@ -152,6 +152,7 @@ async fn cdn_composites_a_watermark_from_the_same_bucket() {
 
     let server = axum_test::TestServer::new(api::router(api::AppState {
         storage: Arc::new(storage),
+        presets: Arc::new(rendition::preset::NoopPresetStore),
         cache: Arc::new(MokaTransformCache::new(10, Duration::from_secs(60))),
         metrics: Arc::new(Metrics::new()),
     }))

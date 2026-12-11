@@ -5,9 +5,11 @@
 //! memory-efficient processing of large images.
 
 mod negotiate;
+mod query;
 mod sharpen;
 mod watermark;
 pub(crate) use negotiate::{negotiate_format, AutoFormats};
+pub(crate) use query::TransformQuery;
 pub use sharpen::UnsharpMask;
 pub use watermark::{LayerPosition, Watermark};
 
@@ -29,6 +31,7 @@ use std::sync::OnceLock;
 /// URL syntax mirrors Scene7 for easy migration:
 /// `/cdn/image.jpg?wid=800&hei=600&fit=crop&fmt=webp&qlt=85`
 #[derive(Debug, Clone, serde::Deserialize, Default)]
+#[serde(try_from = "TransformQuery")]
 pub struct TransformParams {
     /// Output width in pixels.
     pub wid: Option<u32>,
@@ -47,12 +50,10 @@ pub struct TransformParams {
     /// Flip axis: `h` (horizontal mirror), `v` (vertical mirror), `hv` (both).
     pub flip: Option<String>,
     /// Apply the default unsharp mask with `sharp=1`.
-    #[serde(default, deserialize_with = "sharpen::deserialize_switch")]
     pub sharp: bool,
     /// Explicit radius, sigma, amount and threshold take precedence over the preset.
     pub unsharp: Option<UnsharpMask>,
     /// Overlay configured by the layer, layer_pos and layer_opacity query parameters.
-    #[serde(flatten, deserialize_with = "watermark::from_query")]
     pub watermark: Option<Watermark>,
 }
 

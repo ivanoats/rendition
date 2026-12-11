@@ -50,8 +50,7 @@ That is a real Rendition URL. If it looks like a Scene7 URL, that is the point.
   flip (`flip`)
 - Unsharp mask (`unsharp`) and one-shot sharpening (`sharp=1`)
 - Watermark / compositing (`layer`, `layer_pos`, `layer_opacity`)
-- Named transform presets (`?preset=thumbnail`) — stored in Redis, managed via
-  the admin API
+- Named transform preset resolution (`?preset=thumbnail`) with per-request overrides
 
 ### Delivery
 
@@ -214,7 +213,17 @@ overlay returns HTTP 404.
 
 | Parameter | Values | Description |
 |---|---|---|
-| `preset` | preset name | Expand a named transform preset stored in Redis. Explicit URL params override preset defaults. |
+| `preset` | 1–64 ASCII letters, digits, or hyphens | Load named transform defaults before format negotiation and cache lookup. |
+
+Given a `thumbnail` preset with `wid=300&hei=300&fit=crop&fmt=auto`,
+`/cdn/products/boot.jpg?preset=thumbnail&wid=200` produces a 200 × 300 crop
+in a format the client accepts. Equivalent explicit URLs share the cached image.
+Watermark options can be overridden individually. An explicit `sharp=0` also
+disables a preset’s custom unsharp mask.
+
+Applications can supply a `PresetStore` through `build_app_with_presets`.
+The stock binary currently uses an empty store. Unknown names return HTTP 404,
+invalid names return HTTP 400, and a store failure returns HTTP 503.
 
 ---
 
@@ -246,7 +255,7 @@ Embargoed assets return `HTTP 451 Unavailable For Legal Reasons` on the CDN
 path. The response body never includes the release date. The `Surrogate-Key`
 value returned by the create/delete endpoints can be used to issue a CDN purge.
 
-### Preset endpoints
+### Preset endpoints (planned for Unit 5)
 
 ```text
 POST   /admin/presets                Create a named preset

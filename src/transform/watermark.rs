@@ -1,6 +1,6 @@
 use anyhow::Context;
 use libvips::{ops, VipsImage};
-use serde::{de::Error, Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -34,6 +34,33 @@ pub struct Watermark {
 }
 
 impl Watermark {
+    pub(super) fn resolve(
+        path: Option<String>,
+        position: Option<LayerPosition>,
+        opacity: Option<String>,
+        defaults: Option<Self>,
+    ) -> Result<Option<Self>, &'static str> {
+        let (default_path, default_position, default_opacity) = match defaults {
+            Some(mark) => (Some(mark.path), mark.position, mark.opacity),
+            None => (None, LayerPosition::Center, 100),
+        };
+        let Some(path) = path.or(default_path) else {
+            return if position.is_some() || opacity.is_some() {
+                Err("layer_pos and layer_opacity require layer")
+            } else {
+                Ok(None)
+            };
+        };
+        let position = position.unwrap_or(default_position);
+        let opacity = match opacity {
+            Some(value) => value
+                .parse()
+                .map_err(|_| "layer_opacity must be a whole percentage from 0 to 100")?,
+            None => default_opacity,
+        };
+        Self::new(path, position, opacity).map(Some)
+    }
+
     pub fn new(path: String, position: LayerPosition, opacity: u8) -> Result<Self, &'static str> {
         if path.contains(['\\', '\0']) || path.split('/').any(|p| matches!(p, "" | "." | "..")) {
             return Err("layer must be a relative asset path");
@@ -118,33 +145,4 @@ impl Watermark {
         };
         Ok(ops::cast(&merged, format)?)
     }
-}
-
-pub(super) fn from_query<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<Watermark>, D::Error> {
-    #[derive(Deserialize)]
-    struct Fields {
-        layer: Option<String>,
-        layer_pos: Option<LayerPosition>,
-        layer_opacity: Option<String>,
-    }
-    let fields = Fields::deserialize(deserializer)?;
-    let Some(path) = fields.layer else {
-        if fields.layer_pos.is_some() || fields.layer_opacity.is_some() {
-            return Err(D::Error::custom(
-                "layer_pos and layer_opacity require layer",
-            ));
-        }
-        return Ok(None);
-    };
-    let opacity = fields
-        .layer_opacity
-        .as_deref()
-        .unwrap_or("100")
-        .parse()
-        .map_err(|_| D::Error::custom("layer_opacity must be a whole percentage from 0 to 100"))?;
-    Watermark::new(path, fields.layer_pos.unwrap_or_default(), opacity)
-        .map(Some)
-        .map_err(D::Error::custom)
 }

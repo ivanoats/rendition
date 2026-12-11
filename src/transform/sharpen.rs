@@ -66,10 +66,10 @@ impl<'de> Deserialize<'de> for UnsharpMask {
 
 pub(super) fn deserialize_switch<'de, D: Deserializer<'de>>(
     deserializer: D,
-) -> Result<bool, D::Error> {
+) -> Result<Option<bool>, D::Error> {
     match String::deserialize(deserializer)?.as_str() {
-        "0" => Ok(false),
-        "1" => Ok(true),
+        "0" => Ok(Some(false)),
+        "1" => Ok(Some(true)),
         _ => Err(D::Error::custom("sharp must be 0 or 1")),
     }
 }
