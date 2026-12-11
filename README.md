@@ -74,7 +74,7 @@ That is a real Rendition URL. If it looks like a Scene7 URL, that is the point.
   SHA-256 cache keys
 - Redis-backed embargoes with HTTP 451 enforcement for images, watermark layers,
   and video on the CDN
-- Planned admin API on an isolated internal port (`127.0.0.1:3001`) — OIDC SSO
+- Authenticated embargo management on a separate internal port (`127.0.0.1:3001`) — OIDC SSO
   (Okta, Azure AD, Google Workspace) or SHA-256 API key authentication
 - Prometheus `/metrics` endpoint and OpenTelemetry OTLP traces
 - Split health probes: `/health/live` (always 200) and `/health/ready`
@@ -228,8 +228,9 @@ in a format the client accepts. Equivalent explicit URLs share the cached image.
 Watermark options can be overridden individually. An explicit `sharp=0` also
 disables a preset’s custom unsharp mask.
 
-Applications can supply a `PresetStore` through `build_app_with_presets`.
-The stock binary currently uses an empty store. Unknown names return HTTP 404,
+The CDN loads named presets from Redis when `RENDITION_REDIS_URL` is set.
+Without Redis, its default store is empty. Applications can inject a store with
+`build_app_with_presets`. Unknown names return HTTP 404,
 invalid names return HTTP 400, and a store failure returns HTTP 503.
 
 ---
@@ -281,19 +282,23 @@ Use `rediss://` or `rediss-cluster://` for TLS connections.
 Run `cargo test --locked --test redis_embargo -- --ignored` to exercise the
 adapter with isolated Redis containers.
 
-## Admin API (planned)
+## Admin API
 
-The admin API design uses a separate internal listener (`127.0.0.1:3001` by default)
-and is never exposed via the public CDN port. All endpoints require
-authentication.
+Set `RENDITION_REDIS_URL` and configure at least one authentication mode to
+start the admin listener. It binds to `RENDITION_ADMIN_BIND_ADDR`, which
+defaults to `127.0.0.1:3001`. The CDN listener serves public media.
 
-**Authentication:** `Authorization: Bearer <token>`
+Send credentials in the `Authorization: Bearer <token>` header.
 
-- **OIDC / SSO** — JWT from Okta, Azure AD, or Google Workspace. Rendition
-  validates the signature via the IdP's JWKS endpoint, checks expiry, audience,
-  and group membership (`RENDITION_OIDC_ADMIN_GROUP`).
-- **API key** — for CI/CD and service accounts. Keys are stored as SHA-256
-  hashes (`RENDITION_ADMIN_API_KEYS`).
+- For OIDC, configure an HTTPS issuer, audience and admin group. Rendition
+  discovers the issuer's signing keys, refreshes them periodically and on key
+  rotation, and checks the signature, expiry, issuer, audience and membership
+  in the required group or role.
+- For service clients, configure a comma-separated list of 64-character
+  hexadecimal SHA-256 digests in `RENDITION_ADMIN_API_KEYS`. Clients send the
+  original key. Audit records identify each service key by a digest prefix.
+- Missing or invalid credentials return HTTP 401. A valid OIDC token without
+  the configured group or role returns HTTP 403.
 
 ### Embargo endpoints
 
@@ -305,11 +310,27 @@ PUT    /admin/embargoes/{path}       Update embargo date or note
 DELETE /admin/embargoes/{path}       Lift an embargo immediately
 ```
 
-Embargoed assets return `HTTP 451 Unavailable For Legal Reasons` on the CDN
-path. The response body never includes the release date. The `Surrogate-Key`
-value returned by the create/delete endpoints can be used to issue a CDN purge.
+Create accepts an exact relative `asset_path`, a future RFC 3339
+`embargo_until`, and an optional `note`. A successful create returns 201.
+Update accepts a new deadline or note. Omitting the note preserves it and
+sending JSON null clears it. A duplicate create returns 409, a missing record
+returns 404, and a successful lift returns 204.
 
-### Preset endpoints (planned for Unit 5)
+Every successful mutation invalidates that instance's CDN embargo cache before
+responding and returns a `Surrogate-Key` for upstream purges. Other instances
+refresh within their configured TTL.
+
+Admin writes require Redis 7 or newer. A single Redis script appends the action,
+actor, request ID, path, and before/after records to an audit stream and changes
+the embargo. The stream ID supplies the Redis timestamp. The stream survives
+embargo expiry and lifting. Standalone Redis uses `embargo-audit`. Cluster mode
+uses streams named `embargo-audit:{tag}` in the records' hash slots. The API
+exposes no audit edit or deletion routes. Configure Redis persistence, backup
+and retention for the audit history. Each mutation also emits a structured
+`rendition::audit` event. The response carries the correlation UUID in
+`X-Request-Id`.
+
+### Preset endpoints
 
 ```text
 POST   /admin/presets                Create a named preset
@@ -319,11 +340,31 @@ PUT    /admin/presets/{name}         Update a preset
 DELETE /admin/presets/{name}         Delete a preset
 ```
 
+Create a preset on the admin listener with this JSON body.
+
+```json
+{"name":"thumbnail","params":{"wid":300,"hei":300,"fit":"crop","fmt":"auto"}}
+```
+
+Use it at `/cdn/product.jpg?preset=thumbnail`. The `params` object uses the
+CDN query parameter names and accepts numbers or strings. Saving a preset with an unknown format or fit mode returns HTTP 400. PUT takes
+`{"params":{...}}` and replaces the complete parameter set while preserving
+the creator and creation time. Duplicate names return 409 and missing names
+return 404. Presets persist in Redis under `preset:<name>`. Each CDN request
+resolves the current definition before it checks the image cache.
+
 ### Cache purge
 
 ```text
 POST   /admin/purge                  Invalidate in-process cache by path list
 ```
+
+Send `{"paths":["products/boot.jpg","brand/logo.png"]}` to the admin listener.
+The response `{"purged_count":2}` counts distinct paths requested. The purge
+covers cached images that use a listed path as their source or watermark.
+Transforms already in progress can finish their responses, but cannot refill
+the cache with pre-purge data. Call each serving instance to purge its local
+cache and use your CDN provider to purge edge copies.
 
 ---
 

@@ -363,3 +363,400 @@ async fn malformed_or_miskeyed_records_surface_as_errors() {
         ));
     }
 }
+
+#[tokio::test]
+#[ignore = "requires a Redis testcontainer"]
+async fn admin_mutations_invalidate_cdn_cache_and_append_actor_and_snapshots() {
+    use sha2::{Digest, Sha256};
+    let redis = redis().await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("launch")).unwrap();
+    let path = "launch/clip.mp4";
+    std::fs::write(dir.path().join(path), b"video").unwrap();
+    let token = uuid::Uuid::new_v4().to_string();
+    let hash = hex::encode(Sha256::digest(token.as_bytes()));
+    let config = AppConfig {
+        redis_url: Some(redis_url(&redis).await),
+        redis_allow_plaintext: true,
+        assets_path: dir.path().into(),
+        admin_api_keys: vec![hash.clone()],
+        ..Default::default()
+    };
+    let (cdn, admin) = rendition::build_routers(&config).await.unwrap();
+    let cdn = TestServer::new(cdn).unwrap();
+    let admin = TestServer::new(admin.unwrap()).unwrap();
+    let collection = "/admin/embargoes";
+    let item = format!("{collection}/{path}");
+    let asset = format!("/cdn/{path}");
+    let auth = HeaderValue::from_str(&format!("Bearer {token}")).unwrap();
+    let create = serde_json::json!({"asset_path":path,"embargo_until":Utc::now()+TimeDelta::hours(1),"note":"launch"});
+    cdn.get(collection).await.assert_status_not_found();
+    admin.get(&asset).await.assert_status_not_found();
+    cdn.get(&asset).await.assert_status_ok(); // cache a negative decision
+    for req in [
+        admin.get(collection),
+        admin.get(&item),
+        admin.post(collection),
+        admin.put(&item),
+        admin.delete(&item),
+    ] {
+        req.await.assert_status(StatusCode::UNAUTHORIZED);
+    }
+    admin
+        .post(collection)
+        .add_header(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer invalid"),
+        )
+        .json(&create)
+        .await
+        .assert_status(StatusCode::UNAUTHORIZED);
+    let created = admin
+        .post(collection)
+        .add_header(header::AUTHORIZATION, auth.clone())
+        .json(&create)
+        .await;
+    created.assert_status(StatusCode::CREATED);
+    assert_eq!(created.headers()["surrogate-key"], "asset:launch/clip.mp4");
+    let request_id = created.headers()["x-request-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let first = created.json::<EmbargoRecord>();
+    assert_eq!(first.created_by, format!("api-key:{}", &hash[..16]));
+    cdn.get(&asset)
+        .await
+        .assert_status(StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS);
+    admin
+        .post(collection)
+        .add_header(header::AUTHORIZATION, auth.clone())
+        .json(&create)
+        .await
+        .assert_status(StatusCode::CONFLICT);
+    let changed = admin
+        .put(&item)
+        .add_header(header::AUTHORIZATION, auth.clone())
+        .json(&serde_json::json!({"note":null}))
+        .await
+        .json::<EmbargoRecord>();
+    assert_eq!(changed.created_at, first.created_at);
+    assert_eq!(changed.note, None);
+    assert_eq!(
+        admin
+            .get(&item)
+            .add_header(header::AUTHORIZATION, auth.clone())
+            .await
+            .json::<EmbargoRecord>(),
+        changed
+    );
+    assert_eq!(
+        admin
+            .get(collection)
+            .add_header(header::AUTHORIZATION, auth.clone())
+            .await
+            .json::<Vec<EmbargoRecord>>(),
+        [changed]
+    );
+    admin
+        .put(&item)
+        .add_header(header::AUTHORIZATION, auth.clone())
+        .json(&serde_json::json!({"created_by":"spoof"}))
+        .await
+        .assert_status_bad_request();
+    cdn.get(&asset)
+        .await
+        .assert_status(StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS);
+    let release = Utc::now() + TimeDelta::seconds(2);
+    admin
+        .put(&item)
+        .add_header(header::AUTHORIZATION, auth.clone())
+        .json(&serde_json::json!({"embargo_until": release}))
+        .await
+        .assert_status_ok();
+    let wait = (release - Utc::now()).to_std().unwrap_or_default();
+    tokio::time::sleep(wait + std::time::Duration::from_millis(10)).await;
+    cdn.get(&asset).await.assert_status_ok();
+    admin
+        .post(collection)
+        .add_header(header::AUTHORIZATION, auth.clone())
+        .json(&create)
+        .await
+        .assert_status(StatusCode::CREATED);
+    cdn.get(&asset)
+        .await
+        .assert_status(StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS);
+    let lifted = admin
+        .delete(&item)
+        .add_header(header::AUTHORIZATION, auth.clone())
+        .await;
+    lifted.assert_status(StatusCode::NO_CONTENT);
+    cdn.get(&asset).await.assert_status_ok();
+    admin
+        .delete(&item)
+        .add_header(header::AUTHORIZATION, auth.clone())
+        .await
+        .assert_status_not_found();
+    admin
+        .get(&item)
+        .add_header(header::AUTHORIZATION, auth)
+        .await
+        .assert_status_not_found();
+    assert_eq!(cli(&redis, &["XLEN", "embargo-audit"]).await, "5");
+    let events = cli(&redis, &["XRANGE", "embargo-audit", "-", "+"]).await;
+    for field in [
+        "create",
+        "update",
+        "delete",
+        path,
+        &request_id,
+        &first.created_by,
+        "before",
+        "after",
+    ] {
+        assert!(events.contains(field), "missing audit field {field}");
+    }
+    assert!(!events.contains(&token));
+}
+
+#[tokio::test]
+#[ignore = "requires a Redis testcontainer"]
+async fn admin_cannot_change_an_embargo_if_the_audit_append_fails() {
+    use sha2::{Digest, Sha256};
+    let redis = redis().await;
+    let token = uuid::Uuid::new_v4().to_string();
+    let config = AppConfig {
+        redis_url: Some(redis_url(&redis).await),
+        redis_allow_plaintext: true,
+        admin_api_keys: vec![hex::encode(Sha256::digest(token.as_bytes()))],
+        ..Default::default()
+    };
+    let (_, admin) = rendition::build_routers(&config).await.unwrap();
+    let admin = TestServer::new(admin.unwrap()).unwrap();
+    let path = "hold.mp4";
+    let store = connect(&redis).await;
+    store.put(record(path)).await.unwrap();
+    assert_eq!(
+        cli(&redis, &["SET", "embargo-audit", "wrong type"]).await,
+        "OK"
+    );
+    admin
+        .delete("/admin/embargoes/hold.mp4")
+        .add_header(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+        )
+        .await
+        .assert_status(StatusCode::SERVICE_UNAVAILABLE);
+    assert!(store.get(path).await.unwrap().is_some());
+}
+
+#[tokio::test]
+#[ignore = "requires a Redis testcontainer"]
+async fn authenticated_presets_persist_and_change_cdn_output() {
+    use image::GenericImageView;
+    use serde_json::{json, Value};
+    use sha2::{Digest, Sha256};
+
+    let redis = redis().await;
+    let assets = tempfile::tempdir().unwrap();
+    image::RgbImage::from_pixel(48, 48, image::Rgb([10, 20, 30]))
+        .save(assets.path().join("product.png"))
+        .unwrap();
+    let token = uuid::Uuid::new_v4().to_string();
+    let hash = hex::encode(Sha256::digest(token.as_bytes()));
+    let config = AppConfig {
+        assets_path: assets.path().into(),
+        redis_url: Some(redis_url(&redis).await),
+        redis_allow_plaintext: true,
+        admin_api_keys: vec![hash.clone()],
+        max_dimension: 64,
+        ..Default::default()
+    };
+    let (cdn, admin) = rendition::build_routers(&config).await.unwrap();
+    let cdn = TestServer::new(cdn).unwrap();
+    let admin_router = admin.unwrap();
+    let other_client = TestServer::new(admin_router.clone()).unwrap();
+    let admin = TestServer::new(admin_router).unwrap();
+    let collection = "/admin/presets";
+    let item = "/admin/presets/thumbnail";
+    let media = "/cdn/product.png";
+    let create = json!({"name":"thumbnail","params":{"wid":12,"hei":8,"fit":"stretch","sharp":1}});
+    for req in [
+        admin.get(collection),
+        admin.get(item),
+        admin.post(collection),
+        admin.put(item),
+        admin.delete(item),
+    ] {
+        req.await.assert_status(StatusCode::UNAUTHORIZED);
+    }
+    cdn.get(collection).await.assert_status_not_found();
+    let auth = HeaderValue::from_str(&format!("Bearer {token}")).unwrap();
+    for bad in [
+        json!({"name":"bad/name","params":{}}),
+        json!({"name":"nested","params":{"preset":"another"}}),
+        json!({"name":"badformat","params":{"fmt":"pnng"}}),
+        json!({"name":"badfit","params":{"fit":"stetch"}}),
+        json!({"name":"big","params":{"wid":65}}),
+    ] {
+        admin
+            .post(collection)
+            .add_header(header::AUTHORIZATION, auth.clone())
+            .json(&bad)
+            .await
+            .assert_status_bad_request();
+    }
+    let new_preset = |client: &TestServer| {
+        client
+            .post(collection)
+            .add_header(header::AUTHORIZATION, auth.clone())
+            .json(&create)
+    };
+    let (a, b) = tokio::join!(new_preset(&admin), new_preset(&other_client));
+    let (created, duplicate) = if a.status_code() == StatusCode::CREATED {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    created.assert_status(StatusCode::CREATED);
+    duplicate.assert_status(StatusCode::CONFLICT);
+    let record = created.json::<Value>();
+    assert_eq!(record["created_by"], format!("api-key:{}", &hash[..16]));
+    assert_eq!(record["params"], create["params"]);
+    assert_eq!(
+        admin
+            .get(item)
+            .add_header(header::AUTHORIZATION, auth.clone())
+            .await
+            .json::<Value>(),
+        record
+    );
+    assert_eq!(
+        admin
+            .get(collection)
+            .add_header(header::AUTHORIZATION, auth.clone())
+            .await
+            .json::<Value>(),
+        json!([record])
+    );
+    let media_request = || cdn.get(media).add_query_param("preset", "thumbnail");
+    let dimensions = |r: axum_test::TestResponse| {
+        r.assert_status_ok();
+        image::load_from_memory(r.as_bytes()).unwrap().dimensions()
+    };
+    assert_eq!(dimensions(media_request().await), (12, 8));
+    assert_eq!(
+        dimensions(media_request().add_query_param("wid", "9").await),
+        (9, 8)
+    );
+
+    admin
+        .put(item)
+        .add_header(header::AUTHORIZATION, auth.clone())
+        .json(&json!({"params":{"fmt":"pnng"}}))
+        .await
+        .assert_status_bad_request();
+    assert_eq!(dimensions(media_request().await), (12, 8));
+    let changed = admin
+        .put(item)
+        .add_header(header::AUTHORIZATION, auth.clone())
+        .json(&json!({"params":{"wid":6,"fmt":"png"}}))
+        .await;
+    changed.assert_status_ok();
+    let changed = changed.json::<Value>();
+    assert_eq!(changed["created_at"], record["created_at"]);
+    assert_eq!(changed["created_by"], record["created_by"]);
+    assert_eq!(dimensions(media_request().await), (6, 6));
+    let independent = TestServer::new(rendition::build_app(&config).await.unwrap()).unwrap();
+    assert_eq!(
+        dimensions(
+            independent
+                .get(media)
+                .add_query_param("preset", "thumbnail")
+                .await
+        ),
+        (6, 6)
+    );
+    admin
+        .delete(item)
+        .add_header(header::AUTHORIZATION, auth.clone())
+        .await
+        .assert_status(StatusCode::NO_CONTENT);
+    independent
+        .get(media)
+        .add_query_param("preset", "thumbnail")
+        .await
+        .assert_status_not_found();
+    admin
+        .put(item)
+        .add_header(header::AUTHORIZATION, auth.clone())
+        .json(&json!({"params":{}}))
+        .await
+        .assert_status_not_found();
+    admin
+        .delete(item)
+        .add_header(header::AUTHORIZATION, auth)
+        .await
+        .assert_status_not_found();
+}
+
+#[tokio::test]
+#[ignore = "requires a Redis testcontainer"]
+async fn admin_purge_removes_cached_sources_and_watermark_dependents() {
+    use serde_json::{json, Value};
+    use sha2::{Digest, Sha256};
+    let redis = redis().await;
+    let assets = tempfile::tempdir().unwrap();
+    for name in ["first.png", "second.png", "logo.png"] {
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([12, 30, 60, 255]))
+            .save(assets.path().join(name))
+            .unwrap();
+    }
+    let token = uuid::Uuid::new_v4().to_string();
+    let config = AppConfig {
+        assets_path: assets.path().into(),
+        redis_url: Some(redis_url(&redis).await),
+        redis_allow_plaintext: true,
+        admin_api_keys: vec![hex::encode(Sha256::digest(token.as_bytes()))],
+        ..Default::default()
+    };
+    let (cdn, admin) = rendition::build_routers(&config).await.unwrap();
+    let cdn = TestServer::new(cdn).unwrap();
+    let admin = TestServer::new(admin.unwrap()).unwrap();
+    let branded = || {
+        cdn.get("/cdn/second.png")
+            .add_query_param("layer", "logo.png")
+    };
+    cdn.get("/cdn/first.png").await.assert_status_ok();
+    cdn.get("/cdn/second.png").await.assert_status_ok();
+    branded().await.assert_status_ok();
+    for name in ["first.png", "second.png", "logo.png"] {
+        std::fs::remove_file(assets.path().join(name)).unwrap();
+    }
+    let url = "/admin/purge";
+    cdn.post(url).await.assert_status_not_found();
+    let paths = json!({"paths":["first.png","logo.png","logo.png"]});
+    admin
+        .post(url)
+        .json(&paths)
+        .await
+        .assert_status(StatusCode::UNAUTHORIZED);
+    let authorized = || {
+        admin.post(url).add_header(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+        )
+    };
+    authorized()
+        .json(&json!({"paths":["first.png","../invalid"]}))
+        .await
+        .assert_status_bad_request();
+    cdn.get("/cdn/first.png").await.assert_status_ok();
+    branded().await.assert_status_ok();
+    let reply = authorized().json(&paths).await;
+    reply.assert_status_ok();
+    assert_eq!(reply.json::<Value>(), json!({"purged_count":2}));
+    cdn.get("/cdn/first.png").await.assert_status_not_found();
+    branded().await.assert_status_not_found();
+    cdn.get("/cdn/second.png").await.assert_status_ok();
+}

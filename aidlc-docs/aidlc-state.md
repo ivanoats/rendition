@@ -3,7 +3,7 @@
 ## Project Information
 - **Project Type**: Brownfield
 - **Start Date**: 2026-04-09T00:00:00Z
-- **Current Stage**: CONSTRUCTION - Unit 5 (Embargo + Admin API) in progress.
+- **Current Stage**: CONSTRUCTION - Unit 5 (Embargo + Admin API) complete. Unit 6 (Middleware) is next.
 
 ## Workspace State
 - **Existing Code**: Yes
@@ -86,13 +86,17 @@
   - [x] FR-19 - Content-aware smart crop with libvips attention detection, verified on off-center subjects in landscape and portrait images.
   - [x] FR-22 - Stream MP4, WebM, and MOV from local storage or S3. Serve single byte ranges with HTTP 206 and report unsatisfiable ranges with HTTP 416. Image ranges use the final encoded variant.
   - **Verification**: 175 default tests and 11 LocalStack tests passed. FFmpeg sought to 4.25 seconds over HTTP and decoded the same frame as the local MP4. Formatting, Clippy, and the build passed.
-- [ ] Unit 5 - Embargo + Admin API - IN PROGRESS
+- [x] Unit 5 - Embargo + Admin API - COMPLETED (2026-12-11)
   - [x] FR-11 (storage) - Create, read, edit, lift and list exact-path embargo records in Redis. Redis expires each record at its UTC release time.
     - Four Redis integration tests cover concurrent edits, native expiry, reconnects, restart persistence and corrupt records. A three-primary cluster check listed all 150 test records and verified an edit and a lift.
   - [x] FR-11 / FR-14 (CDN) - Cache exact-path hits and misses for the configured TTL and recheck at release time. Enforce HTTP 451 before cached images, visible watermark composites, video, HEAD or range delivery. Failed refreshes preserve active holds and return HTTP 503 for unverified paths.
     - Verification passed for 184 default tests, 6 Redis tests and 11 LocalStack tests. Redis-backed CDN tests covered warm variants, release and extension. Formatting, Clippy and the build passed.
     - PR review added TLS by default for Redis, revalidation of expired replies and a shared failure result for concurrent cache lookups. Regression coverage includes 20 waiters on one failed refresh.
-  - [ ] FR-12 / FR-13 / FR-14 (management) - Add authenticated embargo endpoints, cache invalidation and mutation auditing.
-  - [ ] FR-18 (management) - Persist named presets in Redis and expose authenticated preset CRUD.
+  - [x] FR-12 / FR-13 / FR-14 (management) - Create, inspect, list, update and lift embargoes on the separate admin listener. OIDC group or role checks and hashed service keys authenticate callers. Successful writes append Redis audit entries, emit structured events and invalidate the shared local CDN cache.
+    - 190 default tests, 8 Redis tests and 11 LocalStack tests passed. Coverage includes OIDC key rotation, shortening a cached hold and rejecting a mutation when the audit stream is unavailable. A live three-primary Redis Cluster test verified both HTTP listeners and all 12 audit entries across four assets.
+  - [x] FR-18 (management) - Persist named presets in Redis and expose authenticated preset CRUD. The CDN resolves the current preset before checking cached variants.
+    - 192 default tests, 9 Redis tests and 11 LocalStack tests passed. A live three-primary Redis Cluster test created, listed, updated and deleted 40 presets across all three primaries.
+  - [x] SVC-06 - Authenticated cache purge removes variants by source or watermark path on the receiving instance. In-flight transforms cannot repopulate the cache after a purge.
+    - 193 default tests, 10 Redis integration tests and 11 LocalStack tests passed. The purge test verified authentication, all-or-nothing path validation, immediate eviction and preservation of unrelated variants. Formatting, Clippy and the build passed.
 - [ ] Unit 6 - Middleware - PENDING
 - [ ] Unit 7 - Observability & Ops - PENDING

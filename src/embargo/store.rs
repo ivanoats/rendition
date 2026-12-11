@@ -8,15 +8,46 @@ use super::{validate_path, EmbargoRecord, EmbargoStore, EmbargoStoreError, Embar
 
 const PREFIX: &str = "embargo:";
 
-// Compare the value read for this edit before replacing both the JSON and its expiry.
-// A concurrent edit triggers a fresh merge. A lift or expiry must never be undone.
-const REPLACE_IF_CURRENT: &str = r#"
-local current = redis.call('GET', KEYS[1])
-if not current then return -1 end
-if current ~= ARGV[1] then return 0 end
-redis.call('SET', KEYS[1], ARGV[2], 'PXAT', ARGV[3])
-return 1
-"#;
+#[derive(Clone)]
+pub(crate) struct AuditActor {
+    pub actor: String,
+    pub request_id: uuid::Uuid,
+}
+
+// Each cluster script may only touch one hash slot. Precompute one numeric
+// hash tag per slot so existing record keys, including paths with braces,
+// need no migration. Standalone deployments use a single audit stream.
+async fn audit_stream(record_key: &str, clustered: bool) -> Result<String, EmbargoStoreError> {
+    if !clustered {
+        return Ok("embargo-audit".into());
+    }
+    static TAGS: tokio::sync::OnceCell<Vec<u32>> = tokio::sync::OnceCell::const_new();
+    let tags = TAGS
+        .get_or_try_init(|| async {
+            tokio::task::spawn_blocking(cluster_slot_tags)
+                .await
+                .map_err(|_| EmbargoStoreError::Backend)
+        })
+        .await?;
+    let slot = fred::util::redis_keyslot(record_key.as_bytes()) as usize;
+    Ok(format!("embargo-audit:{{{}}}", tags[slot]))
+}
+
+fn cluster_slot_tags() -> Vec<u32> {
+    let mut tags = vec![0; 16384];
+    let mut remaining = tags.len();
+    for tag in 1u32.. {
+        let slot = fred::util::redis_keyslot(tag.to_string().as_bytes()) as usize;
+        if tags[slot] == 0 {
+            tags[slot] = tag;
+            remaining -= 1;
+            if remaining == 0 {
+                break;
+            }
+        }
+    }
+    tags
+}
 
 pub struct RedisEmbargoStore {
     pool: Pool,
@@ -24,6 +55,10 @@ pub struct RedisEmbargoStore {
 }
 
 impl RedisEmbargoStore {
+    pub(crate) fn pool(&self) -> &Pool {
+        &self.pool
+    }
+
     /// Open a standalone or cluster connection using the configured Redis URL.
     pub async fn connect(redis_url: &str) -> Result<Self, EmbargoStoreError> {
         Self::connect_with_transport(redis_url, false).await
@@ -52,6 +87,110 @@ impl RedisEmbargoStore {
             pool,
             runtime: tokio::runtime::Handle::current(),
         })
+    }
+
+    async fn mutate(
+        &self,
+        action: &str,
+        path: &str,
+        expected: String,
+        record: Option<&EmbargoRecord>,
+        actor: Option<&AuditActor>,
+    ) -> Result<i64, EmbargoStoreError> {
+        let key = format!("{PREFIX}{path}");
+        let mut keys = vec![key];
+        let (json, deadline) = match record {
+            Some(record) => (
+                encode(record)?,
+                expiry_millis(record.embargo_until)?.to_string(),
+            ),
+            None => (String::new(), String::new()),
+        };
+        let mut args = vec![action.to_owned(), expected, json, deadline];
+        if let Some(actor) = actor {
+            keys.push(audit_stream(&keys[0], self.pool.next().is_clustered()).await?);
+            args.extend([
+                path.to_owned(),
+                actor.actor.clone(),
+                actor.request_id.to_string(),
+            ]);
+        }
+        match self
+            .pool
+            .eval(include_str!("mutate.lua"), keys, args)
+            .await?
+        {
+            -1 => Err(EmbargoStoreError::NotFound),
+            -2 => Err(EmbargoStoreError::InvalidInput(
+                "embargo_until must be in the future",
+            )),
+            result => Ok(result),
+        }
+    }
+
+    pub(crate) async fn create_record(
+        &self,
+        record: &EmbargoRecord,
+        actor: Option<&AuditActor>,
+    ) -> Result<(), EmbargoStoreError> {
+        record.validate()?;
+        match self
+            .mutate(
+                "create",
+                &record.asset_path,
+                String::new(),
+                Some(record),
+                actor,
+            )
+            .await?
+        {
+            1 => Ok(()),
+            _ => Err(EmbargoStoreError::AlreadyExists),
+        }
+    }
+
+    pub(crate) async fn lift_record(
+        &self,
+        path: &str,
+        actor: Option<&AuditActor>,
+    ) -> Result<(), EmbargoStoreError> {
+        validate_path(path)?;
+        self.mutate("delete", path, String::new(), None, actor)
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn edit_record(
+        &self,
+        path: &str,
+        update: EmbargoUpdate,
+        actor: Option<&AuditActor>,
+    ) -> Result<EmbargoRecord, EmbargoStoreError> {
+        if update.embargo_until.is_none() && update.note.is_none() {
+            return Err(EmbargoStoreError::InvalidInput(
+                "specify embargo_until or note",
+            ));
+        }
+        for _ in 0..8 {
+            let (raw, mut record) = self.read(path).await?.ok_or(EmbargoStoreError::NotFound)?;
+            if let Some(deadline) = update.embargo_until {
+                record.embargo_until = deadline;
+            }
+            if let Some(note) = &update.note {
+                record.note.clone_from(note);
+            }
+            record.validate()?;
+            let result = self
+                .mutate("update", path, raw, Some(&record), actor)
+                .await?;
+            match result {
+                1 => return Ok(record),
+
+                0 => continue,
+                _ => return Err(EmbargoStoreError::Backend),
+            }
+        }
+        Err(EmbargoStoreError::ConcurrentUpdate)
     }
 
     async fn read(&self, path: &str) -> Result<Option<(String, EmbargoRecord)>, EmbargoStoreError> {
@@ -112,18 +251,7 @@ impl EmbargoStore for RedisEmbargoStore {
     }
 
     async fn put(&self, record: EmbargoRecord) -> Result<(), EmbargoStoreError> {
-        record.validate()?;
-        let created: Option<String> = self
-            .pool
-            .set(
-                format!("{PREFIX}{}", record.asset_path),
-                encode(&record)?,
-                Some(Expiration::PXAT(expiry_millis(record.embargo_until)?)),
-                Some(SetOptions::NX),
-                false,
-            )
-            .await?;
-        created.map(|_| ()).ok_or(EmbargoStoreError::AlreadyExists)
+        self.create_record(&record, None).await
     }
 
     async fn update(
@@ -131,45 +259,11 @@ impl EmbargoStore for RedisEmbargoStore {
         path: &str,
         update: EmbargoUpdate,
     ) -> Result<EmbargoRecord, EmbargoStoreError> {
-        if update.embargo_until.is_none() && update.note.is_none() {
-            return Err(EmbargoStoreError::InvalidInput(
-                "specify embargo_until or note",
-            ));
-        }
-        for _ in 0..8 {
-            let (raw, mut record) = self.read(path).await?.ok_or(EmbargoStoreError::NotFound)?;
-            if let Some(deadline) = update.embargo_until {
-                record.embargo_until = deadline;
-            }
-            if let Some(note) = &update.note {
-                record.note.clone_from(note);
-            }
-            record.validate()?;
-            let args = vec![
-                raw,
-                encode(&record)?,
-                expiry_millis(record.embargo_until)?.to_string(),
-            ];
-            let result: i64 = self
-                .pool
-                .eval(REPLACE_IF_CURRENT, format!("{PREFIX}{path}"), args)
-                .await?;
-            match result {
-                1 => return Ok(record),
-                -1 => return Err(EmbargoStoreError::NotFound),
-                0 => continue,
-                _ => return Err(EmbargoStoreError::Backend),
-            }
-        }
-        Err(EmbargoStoreError::ConcurrentUpdate)
+        self.edit_record(path, update, None).await
     }
 
     async fn delete(&self, path: &str) -> Result<(), EmbargoStoreError> {
-        validate_path(path)?;
-        match self.pool.del::<u64, _>(format!("{PREFIX}{path}")).await? {
-            0 => Err(EmbargoStoreError::NotFound),
-            _ => Ok(()),
-        }
+        self.lift_record(path, None).await
     }
 
     async fn list_active(&self) -> Result<Vec<EmbargoRecord>, EmbargoStoreError> {
