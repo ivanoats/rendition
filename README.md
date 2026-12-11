@@ -347,7 +347,7 @@ Create a preset on the admin listener with this JSON body.
 ```
 
 Use it at `/cdn/product.jpg?preset=thumbnail`. The `params` object uses the
-CDN query parameter names and accepts numbers or strings. PUT takes
+CDN query parameter names and accepts numbers or strings. Saving a preset with an unknown format or fit mode returns HTTP 400. PUT takes
 `{"params":{...}}` and replaces the complete parameter set while preserving
 the creator and creation time. Duplicate names return 409 and missing names
 return 404. Presets persist in Redis under `preset:<name>`. Each CDN request

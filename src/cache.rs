@@ -337,6 +337,69 @@ mod tests {
         compute_cache_key(path, params).expect("test params should serialize")
     }
 
+    #[test]
+    fn racing_purge_and_publish_leave_the_target_absent() {
+        let cache = make_cache();
+        let unrelated = [2; 32];
+        cache.put(unrelated, "other", sample_response());
+        let key = [1; 32];
+        let generation = cache.generation();
+        let start = std::sync::Barrier::new(2);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                cache.put_variant_if_current(
+                    generation,
+                    key,
+                    "base",
+                    Some("logo"),
+                    sample_response(),
+                    false,
+                );
+            });
+            start.wait();
+            cache.invalidate_by_path("logo");
+        });
+        assert!(cache.get(&key).is_none());
+        assert!(cache.get(&unrelated).is_some());
+    }
+
+    proptest! {
+        #[test]
+        fn purge_sequences_agree_with_a_generation_model(
+            commands in prop::collection::vec((0u8..4,0usize..3),1..64)
+        ) {
+            let cache = make_cache();
+            let sources = ["base","other","logo"];
+            let layers = [Some("logo"),None,None];
+            let mut snapshots = [0;3];
+            let mut present = [false;3];
+            let mut generation = 0;
+            for (op, i) in commands {
+                let key = [i as u8;32];
+                match op {
+                    0 => snapshots[i] = cache.generation(),
+                    1 => {
+                        cache.put_variant_if_current(snapshots[i],key,sources[i],layers[i],sample_response(),false);
+                        if snapshots[i] == generation {present[i] = true;}
+                    }
+                    2 => {
+                        cache.invalidate_by_path(sources[i]);
+                        generation += 1;
+                        for j in 0..3 {
+                            if sources[j] == sources[i] || layers[j] == Some(sources[i]) {present[j]=false;}
+                        }
+                    }
+                    _ => prop_assert_eq!(cache.get(&key).is_some(),present[i]),
+                }
+                prop_assert_eq!(cache.generation(),generation);
+                for (j, expected) in present.iter().enumerate() {
+                    prop_assert_eq!(cache.get(&[j as u8;32]).is_some(),*expected);
+                }
+            }
+        }
+    }
+
     // -- Basic get/put -------------------------------------------------------
 
     #[test]

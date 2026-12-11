@@ -1,7 +1,7 @@
 use super::oidc::Oidc;
 use crate::{config::AppConfig, embargo::AuditActor};
 use axum::{
-    extract::{Request, State},
+    extract::{MatchedPath, Request, State},
     http::{header, HeaderValue, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -93,12 +93,23 @@ pub(super) async fn authorize(
                 .insert(AuditActor { actor, request_id });
             next.run(request).await
         }
-        Err(AuthError::Unauthorized) => (
-            StatusCode::UNAUTHORIZED,
-            [(header::WWW_AUTHENTICATE, "Bearer")],
-        )
-            .into_response(),
-        Err(AuthError::Forbidden) => StatusCode::FORBIDDEN.into_response(),
+        Err(denial) => {
+            let response = match denial {
+                AuthError::Unauthorized => (
+                    StatusCode::UNAUTHORIZED,
+                    [(header::WWW_AUTHENTICATE, "Bearer")],
+                )
+                    .into_response(),
+                AuthError::Forbidden => StatusCode::FORBIDDEN.into_response(),
+            };
+            let path = request
+                .extensions()
+                .get::<MatchedPath>()
+                .map_or("/admin", MatchedPath::as_str);
+            tracing::warn!(target: "rendition::audit", %request_id, method = %request.method(), path,
+                status = response.status().as_u16(), "admin access denied");
+            response
+        }
     };
     response.headers_mut().insert(
         "x-request-id",

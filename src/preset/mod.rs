@@ -37,6 +37,25 @@ pub(crate) fn valid_name(name: &str) -> bool {
 pub(crate) struct PresetParams(Map<String, Value>);
 
 impl PresetParams {
+    pub fn validate_for_write(&self, max_dimension: u32) -> Result<(), PresetError> {
+        let params = self.resolve(max_dimension)?;
+        if params
+            .fmt
+            .as_deref()
+            .is_some_and(|f| !matches!(f, "jpeg" | "png" | "webp" | "avif" | "auto"))
+        {
+            return Err(PresetError::Invalid("unsupported preset format"));
+        }
+        if params
+            .fit
+            .as_deref()
+            .is_some_and(|f| !matches!(f, "constrain" | "crop" | "stretch" | "fill" | "smart"))
+        {
+            return Err(PresetError::Invalid("unsupported preset fit mode"));
+        }
+        Ok(())
+    }
+
     pub fn resolve(&self, max_dimension: u32) -> Result<TransformParams, PresetError> {
         let mut query = url::form_urlencoded::Serializer::new(String::new());
         for (name, value) in &self.0 {
@@ -99,7 +118,33 @@ impl PresetParams {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
     use serde_json::json;
+
+    proptest! {
+        #[test]
+        fn submitted_json_round_trips_and_resolves_like_the_url(
+            width in proptest::option::of(1u32..=32),
+            quality in 1u8..=100, text_width in any::<bool>(),
+            include_layer in any::<bool>(), crop_size in 1..=16u8,
+            layer_id in "[a-z0-9]{1,8}",
+        ) {
+            let mut input = json!({"qlt":quality.to_string(),"crop":format!("0, 1, {crop_size}, {crop_size}")});
+            let mut url = format!("qlt={quality}&crop=0%2C+1%2C+{crop_size}%2C+{crop_size}");
+            if let Some(w) = width {
+                input["wid"] = if text_width {json!(w.to_string())} else { json!(w) };
+                url.push_str(&format!("&wid={w}"));
+            }
+            if include_layer {
+                input["layer"] = json!(format!("brand/{layer_id} &+%.png"));
+                url.push_str(&format!("&layer=brand%2F{layer_id}+%26%2B%25.png"));
+            }
+            let preset: PresetParams = serde_json::from_value(input.clone()).unwrap();
+            prop_assert_eq!(serde_json::to_value(&preset).unwrap(),input);
+            let direct: TransformParams = serde_urlencoded::from_str(&url).unwrap();
+            prop_assert_eq!(preset.resolve(32).unwrap().canonical_bytes(),direct.canonical_bytes());
+        }
+    }
 
     #[test]
     fn preset_parameters_follow_the_cdn_query_syntax() {

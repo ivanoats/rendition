@@ -595,6 +595,8 @@ async fn authenticated_presets_persist_and_change_cdn_output() {
     for bad in [
         json!({"name":"bad/name","params":{}}),
         json!({"name":"nested","params":{"preset":"another"}}),
+        json!({"name":"badformat","params":{"fmt":"pnng"}}),
+        json!({"name":"badfit","params":{"fit":"stetch"}}),
         json!({"name":"big","params":{"wid":65}}),
     ] {
         admin
@@ -648,6 +650,13 @@ async fn authenticated_presets_persist_and_change_cdn_output() {
         (9, 8)
     );
 
+    admin
+        .put(item)
+        .add_header(header::AUTHORIZATION, auth.clone())
+        .json(&json!({"params":{"fmt":"pnng"}}))
+        .await
+        .assert_status_bad_request();
+    assert_eq!(dimensions(media_request().await), (12, 8));
     let changed = admin
         .put(item)
         .add_header(header::AUTHORIZATION, auth.clone())

@@ -81,7 +81,7 @@ impl RedisPresetStore {
         actor: String,
     ) -> Result<NamedPreset, PresetError> {
         let key = Self::key(&name)?;
-        params.resolve(self.max_dimension)?;
+        params.validate_for_write(self.max_dimension)?;
         let record = NamedPreset {
             name,
             params,
@@ -103,7 +103,7 @@ impl RedisPresetStore {
         params: PresetParams,
     ) -> Result<NamedPreset, PresetError> {
         let key = Self::key(name)?;
-        params.resolve(self.max_dimension)?;
+        params.validate_for_write(self.max_dimension)?;
         for _ in 0..8 {
             let (raw, mut record) = self.read(name).await?.ok_or(PresetError::Missing)?;
             record.params = params.clone();
