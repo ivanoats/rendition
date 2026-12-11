@@ -89,7 +89,7 @@ C4Container
     Rel(http, preset, "get(preset_name)?", "in-process async")
     Rel(embargo, embargo_store, "get_embargo(path) on cache miss", "Redis async")
     Rel(http, cache, "get(key) / put(key, bytes)", "in-process")
-    Rel(http, storage_adapters, "get(path) / get_range(path, range)", "async")
+    Rel(http, storage_adapters, "get(path) / open_media(path, selection)", "async")
     Rel(http, pipeline, "apply(bytes, params, accept)", "tokio::spawn_blocking")
     Rel(admin_api, idp_ext, "JWKS fetch (1 h cache)", "HTTPS")
     Rel(admin_api, embargo_store, "put/update/delete embargo", "Redis async")
@@ -116,7 +116,7 @@ C4Container
 | Observability | `TraceLayer` + `tracing` + `prometheus` crate `/metrics` + OTLP traces (ADR-0017) |
 | Format negotiation | `fmt=auto` resolves `Accept` header to concrete format before cache key computed (ADR-0011) |
 | CDN cache control | `Surrogate-Key: asset:<path>` + `Cache-Control` + `Vary: Accept` on CDN responses (ADR-0012) |
-| Video delivery | Custom `Range` header parsing; `S3Storage::get_range` passes range to `GetObject` (ADR-0018) |
+| Video delivery | The CDN resolves one byte range. `StorageBackend::open_media` streams local files by seek or uses a native ranged S3 `GetObject` (ADR-0018). |
 
 ---
 
@@ -150,7 +150,7 @@ C4Component
         Component(moka_cache, "cache::MokaTransformCache", "TransformCache impl", "moka::future::Cache<[u8;32], CachedResponse>. Bounded by max_capacity. Per-entry TTL. Thread-safe async API.")
         Component(cache_key, "cache::compute_key()", "fn → [u8; 32]", "SHA-256(asset_path bytes || canonical JSON of TransformParams). Canonical serialisation ensures parameter order does not affect cache hits.")
 
-        Component(storage_trait, "storage::StorageBackend", "pub trait", "get(path) → Result<Asset>. exists(path) → bool. get_range(path, range) → Result<Asset> — S3Storage overrides to pass Range to GetObject (ADR-0018). Send + Sync + 'static.")
+        Component(storage_trait, "storage::StorageBackend", "pub trait", "get and get_range return buffered assets. open_media returns the full length and streams the selected video bytes (ADR-0018). exists checks for an asset.")
         Component(local_storage, "storage::LocalStorage", "StorageBackend impl", "Resolves paths relative to root PathBuf. tokio::fs::read. MIME from extension.")
         Component(s3_storage, "storage::S3Storage", "StorageBackend impl", "aws-sdk-s3 GetObject / HeadObject. Circuit breaker (configurable threshold / cooldown). Credential chain: instance profile → env vars → shared config.")
         Component(circuit_breaker, "storage::CircuitBreaker", "pub struct", "Tracks consecutive S3 errors. Opens after threshold; auto-closes after cooldown. /health/ready reflects open state.")
@@ -174,7 +174,7 @@ C4Component
     Rel(serve_asset, embargo_enforcer, "check_embargo(path)", "")
     Rel(serve_asset, preset_store_trait, "get(preset_name)?", "")
     Rel(serve_asset, cache_trait, "get(key) / put(key, …)", "")
-    Rel(serve_asset, storage_trait, "get(path) / get_range(path, range)", "")
+    Rel(serve_asset, storage_trait, "get(path) / open_media(path, selection)", "")
     Rel(serve_asset, apply_fn, "apply(bytes, params, accept)", "")
     Rel(serve_asset, fmt_negotiator, "negotiates format for fmt=auto", "")
     Rel(cache_trait, cache_key, "uses", "")
@@ -383,6 +383,7 @@ classDiagram
         +get(path: &str) Future~Result~Asset~~
         +exists(path: &str) Future~bool~
         +get_range(path: &str, range: Range~u64~) Future~Result~Asset~~
+        +open_media(path: &str, selection: ByteSelection) Future~Result~MediaRead~~
     }
 
     class LocalStorage {

@@ -79,3 +79,13 @@ multi-range not required for HTML5 video), calls `get_range`, and returns:
 - Multi-range requests (`Range: bytes=0-100, 200-300`) are not supported and
   return `416 Range Not Satisfiable`. HTML5 `<video>` never issues multi-range
   requests, so this is not a practical limitation.
+
+## Unit 4 implementation
+
+The HTTP path uses `StorageBackend::open_media` to stream the selected bytes
+and report the complete representation length. The local adapter seeks on
+the same file handle it measured. For a range request, the S3 adapter reads
+the length with `HeadObject` and passes the range and object ETag to
+`GetObject`. Buffered storage callers can continue using `get_range`.
+Image delivery applies ranges to the encoded variant after cache lookup or
+transformation.

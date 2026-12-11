@@ -27,8 +27,8 @@ use aws_config::{BehaviorVersion, Region};
 use aws_credential_types::Credentials;
 use aws_sdk_s3::config::retry::RetryConfig;
 use aws_sdk_s3::error::SdkError;
-use aws_sdk_s3::operation::get_object::GetObjectError;
-use aws_sdk_s3::operation::head_object::HeadObjectError;
+use aws_sdk_s3::operation::get_object::{GetObjectError, GetObjectOutput};
+use aws_sdk_s3::operation::head_object::{HeadObjectError, HeadObjectOutput};
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::Client;
 use rand::Rng;
@@ -36,8 +36,8 @@ use tracing::instrument;
 
 use super::circuit_breaker::CircuitBreaker;
 use super::{
-    compose_key, content_type_from_ext, Asset, NoopMetrics, Outcome, StorageBackend, StorageError,
-    StorageMetrics,
+    compose_key, content_type_from_ext, Asset, ByteSelection, MediaRead, NoopMetrics, Outcome,
+    StorageBackend, StorageError, StorageMetrics,
 };
 use crate::config::S3Settings;
 
@@ -196,15 +196,25 @@ impl S3Storage {
         }
     }
 
-    async fn fetch_get(&self, key: &str) -> Result<Asset, StorageError> {
-        let out = self
-            .client
+    async fn get_object(
+        &self,
+        key: &str,
+        range: Option<String>,
+        etag: Option<String>,
+    ) -> Result<GetObjectOutput, StorageError> {
+        self.client
             .get_object()
             .bucket(&self.bucket)
             .key(key)
+            .set_range(range)
+            .set_if_match(etag)
             .send()
             .await
-            .map_err(classify_get_object_error)?;
+            .map_err(classify_get_object_error)
+    }
+
+    async fn fetch_get(&self, key: &str) -> Result<Asset, StorageError> {
+        let out = self.get_object(key, None, None).await?;
         let returned_ct = out.content_type().map(|s| s.to_string());
         let bytes = collect_body(out.body).await?;
         let size = bytes.len();
@@ -215,21 +225,14 @@ impl S3Storage {
         })
     }
 
-    async fn fetch_head(&self, key: &str) -> Result<bool, StorageError> {
-        match self
-            .client
+    async fn fetch_head(&self, key: &str) -> Result<HeadObjectOutput, StorageError> {
+        self.client
             .head_object()
             .bucket(&self.bucket)
             .key(key)
             .send()
             .await
-        {
-            Ok(_) => Ok(true),
-            Err(err) => match classify_head_object_error(err) {
-                StorageError::NotFound => Ok(false),
-                other => Err(other),
-            },
-        }
+            .map_err(classify_head_object_error)
     }
 
     async fn fetch_get_range(
@@ -238,15 +241,7 @@ impl S3Storage {
         range: std::ops::Range<u64>,
     ) -> Result<Asset, StorageError> {
         let header = format!("bytes={}-{}", range.start, range.end - 1);
-        let out = self
-            .client
-            .get_object()
-            .bucket(&self.bucket)
-            .key(key)
-            .range(header)
-            .send()
-            .await
-            .map_err(classify_get_object_error)?;
+        let out = self.get_object(key, Some(header), None).await?;
         let returned_ct = out.content_type().map(|s| s.to_string());
         let bytes = collect_body(out.body).await?;
         let expected = (range.end - range.start) as usize;
@@ -268,12 +263,68 @@ impl S3Storage {
         })
     }
 
+    async fn fetch_media(
+        &self,
+        key: &str,
+        selection: ByteSelection,
+    ) -> Result<MediaRead, StorageError> {
+        if selection == ByteSelection::All {
+            let out = self.get_object(key, None, None).await?;
+            return Ok(MediaRead::new(
+                object_length(out.content_length())?,
+                out.body.into_async_read(),
+                Some(self.call_timeout),
+            ));
+        }
+        let head = self.fetch_head(key).await?;
+        let total = object_length(head.content_length())?;
+        let Some(range) = selection.resolve(total) else {
+            return Ok(MediaRead::new(total, tokio::io::empty(), None));
+        };
+        let interval = format!("{}-{}", range.start, range.end - 1);
+        let out = self
+            .get_object(key, Some(format!("bytes={interval}")), head.e_tag)
+            .await?;
+        let expected = format!("bytes {interval}/{total}");
+        if out.content_range() != Some(&expected)
+            || object_length(out.content_length())? != range.end - range.start
+        {
+            return Err(StorageError::Other {
+                source: "unexpected S3 range response".into(),
+            });
+        }
+        Ok(MediaRead::new(
+            total,
+            out.body.into_async_read(),
+            Some(self.call_timeout),
+        ))
+    }
+
     fn record(&self, op: &str, outcome: Outcome, started: Instant) {
         self.metrics.record(op, outcome, started.elapsed());
     }
 }
 
 impl StorageBackend for S3Storage {
+    #[instrument(skip(self))]
+    async fn open_media(
+        &self,
+        path: &str,
+        selection: ByteSelection,
+    ) -> Result<MediaRead, StorageError> {
+        let started = Instant::now();
+        let result = match compose_key(&self.prefix, path) {
+            Ok(key) => {
+                self.circuit_breaker
+                    .call(self.with_retries("open_media", || self.fetch_media(&key, selection)))
+                    .await
+            }
+            Err(err) => Err(err),
+        };
+        self.record("open_media", outcome_of(&result), started);
+        result
+    }
+
     #[instrument(skip(self), fields(backend = "s3", op = "get"))]
     async fn get(&self, path: &str) -> Result<Asset, StorageError> {
         let started = Instant::now();
@@ -304,7 +355,13 @@ impl StorageBackend for S3Storage {
         };
         let result = self
             .circuit_breaker
-            .call(self.with_retries("exists", || self.fetch_head(&key)))
+            .call(self.with_retries("exists", || async {
+                match self.fetch_head(&key).await {
+                    Ok(_) => Ok(true),
+                    Err(StorageError::NotFound) => Ok(false),
+                    Err(err) => Err(err),
+                }
+            }))
             .await;
         self.record("exists", outcome_of(&result), started);
         result
@@ -346,6 +403,14 @@ impl StorageBackend for S3Storage {
 // Pure helpers (kept private; unit-tested below)
 // ---------------------------------------------------------------------------
 
+fn object_length(value: Option<i64>) -> Result<u64, StorageError> {
+    value
+        .and_then(|n| n.try_into().ok())
+        .ok_or_else(|| StorageError::Other {
+            source: "missing or invalid S3 object length".into(),
+        })
+}
+
 fn outcome_of<T>(result: &Result<T, StorageError>) -> Outcome {
     match result {
         Ok(_) => Outcome::Success,
@@ -370,6 +435,13 @@ fn full_jitter_delay(attempt: u32, base: Duration) -> Duration {
 fn classify_get_object_error(err: SdkError<GetObjectError>) -> StorageError {
     // Missing object → NotFound (R-01 terminal).
     if let SdkError::ServiceError(svc) = &err {
+        // The object changed between HEAD and the conditional ranged GET.
+        // Retry the entire selection against the new version.
+        if svc.raw().status().as_u16() == 412 {
+            return StorageError::Unavailable {
+                source: Box::new(err),
+            };
+        }
         match svc.err() {
             GetObjectError::NoSuchKey(_) => return StorageError::NotFound,
             GetObjectError::InvalidObjectState(_) => {

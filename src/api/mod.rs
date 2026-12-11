@@ -33,9 +33,11 @@
 //!
 //! Cache hits and misses are tracked via [`AppState::metrics`].
 
+mod ranges;
+
 use axum::{
     extract::{Path, Query, State},
-    http::{header, HeaderMap, HeaderValue, StatusCode, Uri},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
     routing::get,
     Router,
@@ -46,7 +48,7 @@ use crate::{
     cache::{self, CachedResponse, TransformCache},
     metrics::Metrics,
     preset::{self, PresetStore},
-    storage::{StorageBackend, StorageError},
+    storage::{content_type_from_ext, ByteSelection, StorageBackend, StorageError},
     transform::{self, AutoFormats, TransformParams, TransformQuery},
 };
 
@@ -76,12 +78,25 @@ where
 async fn serve_asset<S>(
     State(state): State<AppState<S>>,
     Path(asset_path): Path<String>,
+    method: Method,
     uri: Uri,
     headers: HeaderMap,
 ) -> Response
 where
     S: StorageBackend,
 {
+    let selection = ranges::requested(&method, &headers);
+    let content_type = content_type_from_ext(&asset_path);
+    if content_type.starts_with("video/") {
+        return ranges::video(
+            state.storage.as_ref(),
+            &asset_path,
+            content_type,
+            selection,
+            &method,
+        )
+        .await;
+    }
     let query = match Query::<TransformQuery>::try_from_uri(&uri) {
         Ok(Query(query)) => query,
         Err(err) => {
@@ -110,7 +125,7 @@ where
             .into_response(),
         Ok(params) => {
             let formats = auto.then(|| transform::negotiate_format(&headers));
-            serve_variant(&state, &asset_path, params, formats).await
+            serve_variant(&state, &asset_path, params, formats, selection).await
         }
         Err(message) => (StatusCode::BAD_REQUEST, message).into_response(),
     };
@@ -171,14 +186,7 @@ fn cached_variant(
 
 impl IntoResponse for CachedResponse {
     fn into_response(self) -> Response {
-        (
-            [(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static(self.content_type),
-            )],
-            self.data,
-        )
-            .into_response()
+        ranges::image(ByteSelection::All, self)
     }
 }
 
@@ -187,10 +195,11 @@ async fn serve_variant<S: StorageBackend>(
     asset_path: &str,
     mut params: TransformParams,
     formats: Option<AutoFormats>,
+    selection: ByteSelection,
 ) -> Response {
     if let Some(hit) = cached_variant(state.cache.as_ref(), asset_path, &mut params, formats) {
         state.metrics.record_cache_hit();
-        return hit.into_response();
+        return ranges::image(selection, hit);
     }
     state.metrics.record_cache_miss();
     if formats.is_some_and(|f| f.opaque.is_none() && f.with_alpha.is_none()) {
@@ -242,7 +251,7 @@ async fn serve_variant<S: StorageBackend>(
                     image.source_has_alpha,
                 );
             }
-            response.into_response()
+            ranges::image(selection, response)
         }
         Err(err) if err.is::<transform::NoAcceptableFormat>() => {
             (StatusCode::NOT_ACCEPTABLE, "no acceptable output format").into_response()

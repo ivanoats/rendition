@@ -13,6 +13,8 @@ use tempfile::TempDir;
 
 #[path = "e2e/preset.rs"]
 mod preset;
+#[path = "e2e/ranges.rs"]
+mod ranges;
 #[path = "e2e/watermark.rs"]
 mod watermark;
 

@@ -234,6 +234,25 @@ invalid names return HTTP 400, and a store failure returns HTTP 503.
 
 ---
 
+## HTTP byte-range delivery
+
+`GET /cdn/videos/show.mp4` streams the original file. MP4, WebM, and MOV
+use `video/mp4`, `video/webm`, and `video/quicktime` respectively. Image
+transforms and presets apply only to image requests.
+
+For a 4096-byte file, a request with `Range: bytes=0-1023` returns HTTP 206,
+`Content-Range: bytes 0-1023/4096`, and exactly 1024 bytes. Open-ended
+(`bytes=1024-`) and suffix (`bytes=-512`) requests are also supported.
+An end beyond the file is clipped. A malformed, unsatisfiable, or multiple
+byte range returns HTTP 416 with `Content-Range: bytes */4096`.
+
+Successful video and image responses advertise `Accept-Ranges: bytes`.
+Image offsets refer to the encoded result of the URL’s transforms and format
+negotiation. A regular GET returns the full representation with HTTP 200.
+HEAD returns the full response headers and an empty body. Requests with
+`If-Range` receive the full representation because the CDN currently emits
+no matching validator.
+
 ## Admin API
 
 The admin API runs on a separate internal listener (`127.0.0.1:3001` by default)
