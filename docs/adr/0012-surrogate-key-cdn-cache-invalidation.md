@@ -42,12 +42,13 @@ Surrogate-Key: asset:campaigns/aw26/hero.jpg
   semantics).
 - Multiple keys MAY be space-separated (e.g. `asset:hero.jpg collection:aw26`) for
   group invalidation. The `collection` key is derived from the first path segment.
-- When an embargo is lifted or a preset is updated via the admin API, Rendition emits
-  a webhook event or structured log entry including the `Surrogate-Key` value.
-  An operator-provided CDN purge script (or future `/admin/purge` endpoint) uses this
-  to issue the CDN purge API call.
+- Operators use the affected keys to issue a purge through the configured CDN. The deployment must establish how operators identify copies affected by a preset change or a newly restricted source or watermark.
 - `Surrogate-Key` headers MUST NOT be forwarded to end clients (stripped at the CDN
   edge or by the Nginx/Kubernetes Ingress).
+
+## Implementation through Unit 5
+
+Embargo mutations return the key in a response header. `POST /admin/purge` evicts the receiving instance’s variants. The operator issues the edge purge. Public response tags and cache policy are tracked in Unit 6 and exercised against the deployment in Unit 7.
 
 ## Consequences
 
@@ -55,17 +56,15 @@ Surrogate-Key: asset:campaigns/aw26/hero.jpg
 
 - A single purge operation invalidates all cached transform variants of an asset
   (all combinations of `wid`, `hei`, `fmt`, etc.) without enumerating them.
-- Critical for embargo lifts: when an embargo expires or is manually lifted, the CDN
-  cache is invalidated instantly rather than waiting for TTL expiry.
+- An operator can invalidate tagged edge entries before their TTL expires. The time until a new hold takes effect at each edge depends on purge propagation. A CDN purge cannot recall a browser-cached response.
 - Fastly, Varnish, and Cloudflare (via Cache-Tag) all support this pattern natively.
-  CloudFront supports it via origin shield + custom invalidation paths.
+  CloudFront deployments need a path-based invalidation strategy.
 - Low overhead: a single string header added to every response.
 
 **Drawbacks:**
 
 - CDN purge is a separate operational step — Rendition emits the key; the operator
-  must integrate purge API calls into their tooling or use the future `/admin/purge`
-  endpoint. This is a deliberate separation of concerns (Rendition does not need CDN
+  must integrate purge API calls into their tooling in addition to purging local transform caches. This is a deliberate separation of concerns (Rendition does not need CDN
   credentials).
 - CloudFront does not natively support `Surrogate-Key` / `Cache-Tag`. CloudFront
   users must implement invalidation via path-based wildcards

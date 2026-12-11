@@ -3,7 +3,7 @@
 ## Project Information
 - **Project Type**: Brownfield
 - **Start Date**: 2026-04-09T00:00:00Z
-- **Current Stage**: CONSTRUCTION - Unit 5 (Embargo + Admin API) complete. Unit 6 (Middleware) is next.
+- **Current Stage**: CONSTRUCTION - Unit 5 (Embargo + Admin API) complete. Unit 6 (Middleware) has started on a feature branch.
 
 ## Workspace State
 - **Existing Code**: Yes
@@ -11,11 +11,11 @@
 - **Build System**: Cargo (Cargo.toml)
 - **Project Structure**: Single binary crate with library modules (src/main.rs, src/lib.rs, src/api/, src/storage/, src/transform/)
 - **Reverse Engineering Needed**: Yes
-- **Workspace Root**: /Users/ivan/dev/rendition
+- **Workspace Root**: Rendition repository root
 
 ## Code Location Rules
 - **Application Code**: Workspace root (NEVER in aidlc-docs/)
-- **Documentation**: aidlc-docs/ only
+- **Documentation**: AI-DLC plans and evidence live in `aidlc-docs/`. Runtime architecture and decision records live in `docs/`.
 - **Structure patterns**: See code-generation.md Critical Rules
 
 ## Extension Configuration
@@ -24,6 +24,10 @@
 |------------------------|---------|-------------------------|
 | Security Baseline      | Yes     | Requirements Analysis   |
 | Property-Based Testing | Yes     | Requirements Analysis   |
+
+## Current delivery plan
+
+Keep the seven units. Unit 6 owns the origin HTTP contract, including the remaining FR-21 headers. Unit 7 verifies telemetry and service lifecycle first, then deployment, CDN integration and release gates. [Execution plan](inception/plans/execution-plan.md) · [Unit dependencies](inception/application-design/unit-of-work-dependency.md) · [Runtime diagrams](../docs/architecture.md)
 
 ## Stage Progress
 
@@ -98,5 +102,5 @@
     - 192 default tests, 9 Redis tests and 11 LocalStack tests passed. A live three-primary Redis Cluster test created, listed, updated and deleted 40 presets across all three primaries.
   - [x] SVC-06 - Authenticated cache purge removes variants by source or watermark path on the receiving instance. In-flight transforms cannot repopulate the cache after a purge.
     - 193 default tests, 10 Redis integration tests and 11 LocalStack tests passed. The purge test verified authentication, all-or-nothing path validation, immediate eviction and preservation of unrelated variants. Formatting, Clippy and the build passed.
-- [ ] Unit 6 - Middleware - PENDING
+- [ ] Unit 6 - Middleware - IN PROGRESS (FR-04 inbound request limits)
 - [ ] Unit 7 - Observability & Ops - PENDING

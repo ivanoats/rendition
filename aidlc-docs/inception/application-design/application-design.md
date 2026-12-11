@@ -36,54 +36,28 @@ reference. See the individual files for full detail.
 
 ---
 
-## Module File Tree
+## Implementation map
 
-```text
-src/
-├── main.rs                   — startup: load config, init OTEL, bind listeners
-├── lib.rs                    — build_app(): wire components, stack middleware
-├── config.rs                 — C-01: AppConfig, envy loading, validation
-├── storage/
-│   ├── mod.rs                — C-02: StorageBackend trait, Asset, content_type helper
-│   ├── local.rs              — LocalStorage impl
-│   └── s3.rs                 — S3Storage impl + CircuitBreaker
-├── transform/
-│   ├── mod.rs                — C-03: TransformParams, apply(), negotiate_format()
-│   └── pipeline.rs           — apply_blocking(), per-step functions
-├── cache.rs                  — C-04: TransformCache trait, MokaTransformCache, compute_cache_key()
-├── embargo/
-│   ├── mod.rs                — C-05: EmbargoRecord, EmbargoStore trait, EmbargoEnforcer
-│   └── redis_store.rs        — RedisEmbargoStore impl
-├── preset/
-│   ├── mod.rs                — C-06: NamedPreset, PresetStore trait, resolve_params()
-│   └── redis_store.rs        — RedisPresetStore impl (shares Redis pool with embargo)
-├── api/
-│   └── mod.rs                — C-07: AppState, cdn_router(), serve_asset()
-├── admin/
-│   ├── mod.rs                — C-08: admin_router(), AdminState
-│   ├── auth.rs               — AuthLayer, JwksCache, AdminIdentity
-│   ├── embargo_handlers.rs   — CRUD handlers for /admin/embargoes
-│   ├── preset_handlers.rs    — CRUD handlers for /admin/presets
-│   └── purge_handlers.rs     — POST /admin/purge handler
-├── middleware/
-│   └── mod.rs                — C-09: cdn_middleware_stack(), security_headers_layer()
-└── observability/
-    ├── mod.rs                — C-10: Metrics, init_otel(), OtelGuard
-    └── health.rs             — liveness_handler(), readiness_handler()
-```
+The [runtime diagrams](../../../docs/architecture.md) show the Unit 5 listeners, cache boundaries and processing order. The suggested C-09 middleware and C-10 observability modules describe the remaining units.
 
----
+| Area | Current source |
+|---|---|
+| Configuration, bootstrap and listeners | [config](../../../src/config.rs), [router wiring](../../../src/lib.rs), [binary](../../../src/main.rs) |
+| Storage, cache and transforms | [storage](../../../src/storage), [cache](../../../src/cache.rs), [transform pipeline](../../../src/transform) |
+| Public delivery | [CDN handler](../../../src/api/mod.rs), [range responses](../../../src/api/ranges.rs) |
+| Management | [admin routes and authentication](../../../src/admin), [embargo records and audit](../../../src/embargo), [preset storage](../../../src/preset) |
+| Operational signals | [process-local counters](../../../src/metrics.rs), [storage metrics interface](../../../src/storage/mod.rs) |
 
 ## Service Summary
 
 | ID | Service | Orchestrator | Key flow |
 |---|---|---|---|
-| SVC-01 | Asset Delivery | `serve_asset` | preset → embargo → cache → storage → transform → headers → respond |
-| SVC-02 | Embargo Management | `embargo_handlers` | auth → validate → store → invalidate local cache → audit |
+| SVC-01 | Asset Delivery | `serve_asset` | source embargo → video stream or preset resolution → watermark check → image cache and transform |
+| SVC-02 | Embargo Management | `embargo_handlers` | auth → validate → Redis mutation and audit → invalidate local decision |
 | SVC-03 | Preset Management | `preset_handlers` | auth → validate → store → resolve on CDN path |
 | SVC-04 | Admin Authentication | `AuthLayer` | JWT validate (JWKS) or API key hash compare → inject identity |
 | SVC-05 | Application Bootstrap | `main` / `lib` | config → OTEL → metrics → storage → Redis → cache → routers → listeners |
-| SVC-06 | Cache Purge | `purge_handlers` | auth → invalidate in-process cache → return surrogate key for CDN |
+| SVC-06 | Cache Purge | `purge_handlers` | auth → validate paths → evict local variants → return distinct path count |
 
 ---
 
@@ -96,6 +70,7 @@ classDiagram
         +get(path) Asset
         +exists(path) bool
         +get_range(path, range) Asset
+        +open_media(path, selection) MediaRead
     }
     class EmbargoStore {
         <<trait port>>
@@ -107,11 +82,7 @@ classDiagram
     }
     class PresetStore {
         <<trait port>>
-        +get(name) Option~NamedPreset~
-        +put(preset)
-        +update(name, params)
-        +delete(name)
-        +list() Vec~NamedPreset~
+        +get(name) Option~TransformParams~
     }
     class TransformCache {
         <<trait port>>
@@ -135,7 +106,7 @@ classDiagram
 1. **AWS SDK confined to `src/storage/s3.rs`** — zero leakage into API or
    transform layers (ADR-0004 / NFR-06).
 2. **libvips confined to `src/transform/`** — callers see only `Vec<u8>`.
-3. **Redis client confined to `src/embargo/redis_store.rs` and
+3. **Redis client confined to `src/embargo/store.rs` and
    `src/preset/redis_store.rs`** — callers see only traits.
 4. **`prometheus` imports confined to `src/observability/`** — all other
    components use `Metrics::record_*()` methods.
@@ -143,16 +114,15 @@ classDiagram
    ADR-0008) — enforced in `serve_asset` by returning 451 before `cache.put`.
 6. **Admin components must not be imported by CDN-path components** — the two
    routers share state via `Arc<dyn Trait>` boundaries only.
-7. **`AppConfig` is immutable after bootstrap** — `Arc<AppConfig>` only.
+7. **Configuration is immutable after bootstrap.** Router construction passes the required settings and shared resources to each handler.
 
 ---
 
-## Open Decisions Carried Forward
+## Decisions confirmed during construction
 
-| Topic | Status | Resolves In |
-|---|---|---|
-| Redis crate selection (`fred` vs `redis`) | Unresolved | Functional Design — Unit 5 |
-| Redis connection pool size | Unresolved | NFR Design — Unit 5 |
-| `RENDITION_RATE_LIMIT_KEY` default (`peer_ip` vs `x_forwarded_for`) | Unresolved | NFR Design — Unit 6 |
-| Audit trail storage (structured log vs separate store) | FR-14 says audit log — structured log is sufficient for v1 | Code Generation — Unit 5 |
-| Background embargo cleanup job | FR-14 SHOULD — deferred to v2 if Redis TTL handles it natively | Code Generation — Unit 5 |
+| Question | Resolution |
+|---|---|
+| Redis client and pool | Fred manages a two-client pool shared by the embargo and preset stores. TLS is the default. |
+| Release and audit durability | Redis uses absolute millisecond expiry for holds. A management mutation appends its audit entry in the same script. Standalone Redis uses one audit stream and Cluster uses same-slot streams. |
+| Rate-limit identity | Unit 1 defaults to `peer_ip`. Unit 6 verifies extraction, proxy trust, and rate-limit responses. |
+| Operational readiness | Unit 7 owns the Prometheus endpoint, OTLP, dependency checks, deployment and release tests. |

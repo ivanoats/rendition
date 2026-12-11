@@ -17,32 +17,18 @@ response headers.
 
 **Flow:**
 
-```text
-1. Validate & sanitise asset_path (strip leading slash, path traversal check)
-2. Parse & validate TransformParams (FR-09) → 400 on violation
-3. Resolve preset (if ?preset= present) via PresetStore
-4. Merge preset params with explicit URL params (explicit wins)
-5. Negotiate format (fmt=auto → negotiate_format(Accept header))
-6. EmbargoEnforcer.check(path) → 451 if active embargo found
-7. Compute CacheKey = compute_cache_key(path, params, format)
-8. TransformCache.get(key) → if hit: set headers, return 200/206
-9. StorageBackend.exists(path) → 404 if missing
-10. StorageBackend.get(path) or get_range(path, range) for byte-range requests
-11. transform::apply(bytes, params, format) via spawn_blocking
-12. TransformCache.put(key, response)  [skip if asset was embargoed — never reached]
-13. Set response headers:
-    - Content-Type from transform result
-    - Cache-Control from config
-    - Surrogate-Key: asset:{path}
-    - Vary: Accept  (if fmt=auto)
-    - Accept-Ranges: bytes
-    - X-Request-Id from request extension
-14. Return 200 OK or 206 Partial Content
-```
+1. Check the source embargo before content lookup. Return 451 for an active hold or 503 for an unverified path after a failed refresh.
+2. For video, select the range and stream through the storage adapter.
+3. For images, resolve any named preset and apply explicit URL settings. Check bounds and any visible watermark embargo.
+4. Check the resolved image variant in the transform cache. On a miss, read the source and optional watermark, then run the blocking pipeline.
+5. Insert the variant if its purge generation is still current. Serve all or part of the encoded representation. Negotiated formats carry `Vary: Accept`.
+
+[Implemented request lifecycle](../../../docs/architecture.md#public-request-lifecycle)
+
 
 **Components involved:** C-01, C-02, C-03, C-04, C-05, C-06, C-09, C-10
 
-**Error responses:**
+**HTTP contract across Units 5 and 6.** Unit 6 supplies rate limiting, body limits, uniform validation and generic errors.
 
 | Condition | Status |
 |---|---|
@@ -58,7 +44,7 @@ response headers.
 
 ## SVC-02 — Embargo Management Service
 
-**Orchestrated by:** Admin handlers in `src/admin/embargo_handlers.rs`
+**Orchestrated by:** Admin handlers in `src/admin/mod.rs`
 
 **Purpose:** Allow authenticated admins to create, read, update, and delete
 embargo records. Maintain consistency between the durable store and the
@@ -71,7 +57,7 @@ in-process enforcer cache.
 2. Validate request body (embargo_until in future, valid path) → 400
 3. EmbargoStore.get(path) → 409 if already embargoed
 4. EmbargoStore.put(record) with audit fields (created_by, created_at)
-5. Write to audit log (FR-14)
+5. The Redis mutation script appends the audit entry with the record change. The handler invalidates the local decision before replying.
 6. Return 201 Created with EmbargoRecord + Surrogate-Key value for CDN purge
 ```
 
@@ -82,7 +68,7 @@ in-process enforcer cache.
 2. EmbargoStore.get(path) → 404 if not found
 3. EmbargoStore.delete(path)
 4. EmbargoEnforcer.invalidate(path)  ← immediate local cache flush
-5. Write to audit log
+5. The deletion and its audit entry commit together in Redis
 6. Return 204 No Content + Surrogate-Key header for operator CDN purge call
 ```
 
@@ -92,7 +78,7 @@ in-process enforcer cache.
 
 ## SVC-03 — Preset Management Service
 
-**Orchestrated by:** Admin handlers in `src/admin/preset_handlers.rs`
+**Orchestrated by:** Admin handlers in `src/admin/presets.rs`
 
 **Purpose:** Allow admins to define named transform presets that simplify CDN
 URLs and encapsulate approved transform configurations.
@@ -167,26 +153,11 @@ failure prevents the server from starting.
 
 **Flow:**
 
-```text
-1. AppConfig::load() → exit(1) on failure with clear error
-2. init_otel(&config) → OtelGuard (flush on Drop)
-3. Metrics::new() → register Prometheus metrics
-4. Select storage backend:
-   - config.storage_backend == Local  → LocalStorage::new(config.assets_path)
-   - config.storage_backend == S3    → S3Storage::new(&config.s3()?)
-5. RedisEmbargoStore::new(config.redis_url) → shared Redis pool
-6. EmbargoEnforcer::new(store, config.embargo_cache_ttl)
-7. RedisPresetStore::new(redis_pool)
-8. MokaTransformCache::new(config.cache_max_entries, config.cache_ttl)
-9. AppState { storage, cache, embargo, presets, config, metrics }
-10. Build CDN router with cdn_middleware_stack
-11. Build admin router with AuthLayer
-12. Bind RENDITION_BIND_ADDR → cdn_listener
-13. Bind RENDITION_ADMIN_BIND_ADDR → admin_listener
-14. tokio::spawn(axum::serve(cdn_listener, cdn_router))
-15. tokio::spawn(axum::serve(admin_listener, admin_router))
-16. Await CancellationToken (SIGTERM/SIGINT) → graceful shutdown both servers
-```
+1. Initialize tracing and load validated configuration.
+2. Build the local or S3 adapter and process-local caches. With a Redis URL, connect the shared pool for embargoes and presets.
+3. Build the public router. When admin authentication is configured, build a separate admin router using the same pool and caches.
+4. Bind the configured listeners and serve. Unit 7 adds coordinated shutdown and telemetry export.
+
 
 **Components involved:** C-01 through C-10 (all)
 
@@ -194,7 +165,7 @@ failure prevents the server from starting.
 
 ## SVC-06 — Cache Purge Service
 
-**Orchestrated by:** `POST /admin/purge` handler in `src/admin/purge_handlers.rs`
+**Orchestrated by:** `POST /admin/purge` handler in `src/admin/purge.rs`
 
 **Purpose:** Allow admins to invalidate in-process transform cache entries by
 asset path, typically after uploading a new version of an asset to storage.

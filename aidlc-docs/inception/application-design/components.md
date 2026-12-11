@@ -1,5 +1,8 @@
 # Components
 
+The component inventory includes the Unit 6 and 7 target. See the [runtime architecture](../../../docs/architecture.md) for the implemented Unit 5 surface.
+
+
 ## Overview
 
 Rendition is structured as a single Rust crate with logically separated modules.
@@ -117,7 +120,7 @@ Sub-components:
 **Boundaries:**
 
 - `EmbargoEnforcer` depends on `EmbargoStore` trait only — no Redis import
-- Redis client code is contained in `src/embargo/redis_store.rs`
+- Redis client code is contained in `src/embargo/store.rs`
 - CDN path calls `EmbargoEnforcer::check` (read-only, fast)
 - Admin path calls `EmbargoStore` directly for mutations
 
@@ -131,7 +134,7 @@ C-05 under a separate key namespace (`preset:{name}`).
 
 **Key types:**
 
-- `PresetStore` — async trait (port): `get`, `put`, `delete`, `list`
+- `PresetStore` is the CDN read interface. The Redis adapter also exposes management operations to the admin router.
 - `RedisPresetStore` — Redis-backed implementation (reuses the Redis connection
   pool from C-05)
 - `NamedPreset` — `name: String`, `params: TransformParams`, `created_by`,
