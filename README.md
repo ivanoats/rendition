@@ -156,11 +156,16 @@ cropping (default).
 
 | Parameter | Values | Default | Description |
 |---|---|---|---|
-| `fmt` | `jpeg` `webp` `avif` `png` `auto` | `jpeg` | Output format. `auto` picks AVIF → WebP → JPEG based on `Accept` header. |
+| `fmt` | `jpeg` `webp` `avif` `png` `auto` | Source format when supported | Use `auto` to negotiate the output format from `Accept`. |
 | `qlt` | 1–100 | `85` | Quality for lossy formats |
 
-When `fmt=auto` is used, the response includes `Vary: Accept` so CDN edges
-cache format variants separately.
+`fmt=auto` honors the client's quality weights. For equal weights, Rendition
+prefers AVIF, then WebP, then PNG for sources with an alpha channel, then JPEG.
+AVIF and WebP require an explicit media type in `Accept` and an available
+encoder. With a missing or wildcard-only header, opaque images use JPEG and
+images with alpha use PNG. If no eligible format is acceptable, Rendition
+returns HTTP 406. Negotiated responses include `Vary: Accept` on cache hits
+and misses.
 
 ### Crop, rotate, flip
 

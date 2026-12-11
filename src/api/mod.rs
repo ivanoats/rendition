@@ -14,7 +14,7 @@
 //! | `wid`     | Output width (px)                                         | original    |
 //! | `hei`     | Output height (px)                                        | original    |
 //! | `fit`     | Fit mode: `crop` · `fit` · `stretch` · `constrain`       | `constrain` |
-//! | `fmt`     | Output format: `webp` · `avif` · `jpeg` · `png`          | original    |
+//! | `fmt`     | Output format: `auto` · `webp` · `avif` · `jpeg` · `png`  | original    |
 //! | `qlt`     | Quality 1–100 (lossy formats)                             | `85`        |
 //! | `crop`    | Pre-resize crop region `x,y,w,h`                          | none        |
 //!
@@ -29,7 +29,7 @@
 
 use axum::{
     extract::{Path, Query, State},
-    http::{header, HeaderValue, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode, Uri},
     response::{IntoResponse, Response},
     routing::get,
     Router,
@@ -40,7 +40,7 @@ use crate::{
     cache::{self, CachedResponse, TransformCache},
     metrics::Metrics,
     storage::{StorageBackend, StorageError},
-    transform::{self, TransformParams},
+    transform::{self, AutoFormats, TransformParams},
 };
 
 /// Shared application state injected into every handler via axum's [`State`] extractor.
@@ -63,44 +63,96 @@ where
         .with_state(state)
 }
 
-/// Serve and optionally transform a media asset.
-///
-/// Pipeline (per component design C-07):
-/// 1. Compute cache key from `(path, params)`.
-/// 2. **Cache hit** → return cached bytes + record hit metric.
-/// 3. **Cache miss** → record miss metric, continue.
-/// 4. Fetch raw bytes from storage backend (→ 404 if missing).
-/// 5. Run the transform pipeline (→ 500 on failure).
-/// 6. Store the result in the cache.
-/// 7. Stream the result with the correct `Content-Type`.
+/// Vary belongs to the requesting URL, even when an explicit format shares its cached bytes.
 async fn serve_asset<S>(
     State(state): State<AppState<S>>,
     Path(asset_path): Path<String>,
-    Query(params): Query<TransformParams>,
+    uri: Uri,
+    headers: HeaderMap,
 ) -> Response
 where
     S: StorageBackend,
 {
-    // ── Step 1: cache lookup ────────────────────────────────────────────────
-    let cache_key = cache::compute_cache_key(&asset_path, &params);
-
-    if let Some(key) = &cache_key {
-        if let Some(cached) = state.cache.get(key) {
-            state.metrics.record_cache_hit();
-            return (
-                [(
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_static(cached.content_type),
-                )],
-                cached.data,
+    let (mut response, vary) = match Query::<TransformParams>::try_from_uri(&uri) {
+        Ok(Query(params)) => {
+            let auto = params.fmt.as_deref() == Some("auto");
+            let formats = auto.then(|| transform::negotiate_format(&headers));
+            (
+                serve_variant(&state, &asset_path, params, formats).await,
+                auto,
             )
-                .into_response();
         }
+        Err(err) => {
+            // A different parameter may be invalid even when fmt=auto is well formed.
+            let auto = url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+                .any(|(name, value)| name == "fmt" && value == "auto");
+            (err.into_response(), auto)
+        }
+    };
+    if vary {
+        response
+            .headers_mut()
+            .append(header::VARY, HeaderValue::from_static("Accept"));
+    }
+    response
+}
+
+fn cached_variant(
+    cache: &dyn TransformCache,
+    path: &str,
+    params: &mut TransformParams,
+    formats: Option<AutoFormats>,
+) -> Option<CachedResponse> {
+    if let Some(formats) = formats {
+        if formats.opaque != formats.with_alpha {
+            // A previously requested explicit JPEG may have come from a transparent PNG.
+            // Only reuse a candidate if this request would select it for that same source.
+            for has_alpha in [false, true] {
+                if let Some(fmt) = formats.for_source(has_alpha) {
+                    params.fmt = Some(fmt.to_owned());
+                    let key = cache::compute_cache_key(path, params)?;
+                    if let Some(hit) = cache.get_for_alpha(&key, has_alpha) {
+                        return Some(hit);
+                    }
+                }
+            }
+            return None;
+        }
+        params.fmt = Some(formats.opaque?.to_owned());
+    }
+    cache.get(&cache::compute_cache_key(path, params)?)
+}
+
+impl IntoResponse for CachedResponse {
+    fn into_response(self) -> Response {
+        (
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static(self.content_type),
+            )],
+            self.data,
+        )
+            .into_response()
+    }
+}
+
+async fn serve_variant<S: StorageBackend>(
+    state: &AppState<S>,
+    asset_path: &str,
+    mut params: TransformParams,
+    formats: Option<AutoFormats>,
+) -> Response {
+    if let Some(hit) = cached_variant(state.cache.as_ref(), asset_path, &mut params, formats) {
+        state.metrics.record_cache_hit();
+        return hit.into_response();
     }
     state.metrics.record_cache_miss();
+    if formats.is_some_and(|f| f.opaque.is_none() && f.with_alpha.is_none()) {
+        return (StatusCode::NOT_ACCEPTABLE, "no acceptable output format").into_response();
+    }
 
     // ── Step 2: storage fetch ───────────────────────────────────────────────
-    match state.storage.exists(&asset_path).await {
+    match state.storage.exists(asset_path).await {
         Ok(true) => {}
         Ok(false) => {
             return (
@@ -109,35 +161,33 @@ where
             )
                 .into_response();
         }
-        Err(err) => return storage_error_response(&asset_path, err),
+        Err(err) => return storage_error_response(asset_path, err),
     }
 
-    let asset = match state.storage.get(&asset_path).await {
+    let asset = match state.storage.get(asset_path).await {
         Ok(asset) => asset,
-        Err(err) => return storage_error_response(&asset_path, err),
+        Err(err) => return storage_error_response(asset_path, err),
     };
 
     // ── Step 3: transform ───────────────────────────────────────────────────
-    match transform::apply(asset.data, params, &asset.content_type).await {
-        Ok((bytes, content_type)) => {
-            // Wrap in Bytes for zero-copy cloning into cache + response.
-            let data = bytes::Bytes::from(bytes);
-            // Store the successful response in the cache if we have a key.
-            if let Some(key) = cache_key {
-                state.cache.put(
+    match transform::apply_for_request(asset.data, params, &asset.content_type, formats).await {
+        Ok(image) => {
+            let response = CachedResponse {
+                data: image.data.into(),
+                content_type: image.content_type,
+            };
+            if let Some(key) = cache::compute_cache_key(asset_path, &image.params) {
+                state.cache.put_with_alpha(
                     key,
-                    &asset_path,
-                    CachedResponse {
-                        data: data.clone(),
-                        content_type,
-                    },
+                    asset_path,
+                    response.clone(),
+                    image.source_has_alpha,
                 );
             }
-            (
-                [(header::CONTENT_TYPE, HeaderValue::from_static(content_type))],
-                data,
-            )
-                .into_response()
+            response.into_response()
+        }
+        Err(err) if err.is::<transform::NoAcceptableFormat>() => {
+            (StatusCode::NOT_ACCEPTABLE, "no acceptable output format").into_response()
         }
         Err(err) => {
             tracing::error!("transform error for {asset_path}: {err:#}");

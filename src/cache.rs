@@ -75,6 +75,22 @@ pub trait TransformCache: Send + Sync + 'static {
     /// stored in a secondary index to enable [`invalidate_by_path`].
     fn put(&self, key: CacheKey, path: &str, response: CachedResponse);
 
+    /// An alpha-dependent lookup requires metadata from the same source as the cached bytes.
+    fn get_for_alpha(&self, _key: &CacheKey, _source_has_alpha: bool) -> Option<CachedResponse> {
+        None
+    }
+
+    /// Store the source's alpha flag alongside a transformed response when supported.
+    fn put_with_alpha(
+        &self,
+        key: CacheKey,
+        path: &str,
+        response: CachedResponse,
+        _source_has_alpha: bool,
+    ) {
+        self.put(key, path, response);
+    }
+
     /// Remove a single entry by key.  No-op if the key is not present.
     fn invalidate(&self, key: &CacheKey);
 
@@ -110,9 +126,15 @@ type PathIndex = Arc<Mutex<HashMap<String, HashSet<CacheKey>>>>;
 /// are evicted by TTL, capacity, or explicit invalidation, preventing the
 /// index from growing without bound (Gemini + Copilot review feedback).
 pub struct MokaTransformCache {
-    inner: MokaCache<CacheKey, CachedResponse>,
+    inner: MokaCache<CacheKey, CacheEntry>,
     path_index: PathIndex,
     key_to_path: KeyToPath,
+}
+
+#[derive(Clone)]
+struct CacheEntry {
+    response: CachedResponse,
+    source_has_alpha: Option<bool>,
 }
 
 impl MokaTransformCache {
@@ -127,7 +149,7 @@ impl MokaTransformCache {
         // invalidation.
         let pi = Arc::clone(&path_index);
         let kp = Arc::clone(&key_to_path);
-        let listener = move |key: Arc<CacheKey>, _val: CachedResponse, _cause| {
+        let listener = move |key: Arc<CacheKey>, _val: CacheEntry, _cause| {
             if let Ok(mut kp_guard) = kp.lock() {
                 if let Some(path) = kp_guard.remove(key.as_ref()) {
                     if let Ok(mut pi_guard) = pi.lock() {
@@ -162,21 +184,55 @@ impl MokaTransformCache {
     pub(crate) fn run_pending_tasks(&self) {
         self.inner.run_pending_tasks();
     }
-}
-
-impl TransformCache for MokaTransformCache {
-    fn get(&self, key: &CacheKey) -> Option<CachedResponse> {
-        self.inner.get(key)
-    }
-
-    fn put(&self, key: CacheKey, path: &str, response: CachedResponse) {
-        self.inner.insert(key, response);
+    fn insert(&self, key: CacheKey, path: &str, entry: CacheEntry) {
+        self.inner.insert(key, entry);
         if let Ok(mut index) = self.path_index.lock() {
             index.entry(path.to_owned()).or_default().insert(key);
         }
         if let Ok(mut kp) = self.key_to_path.lock() {
             kp.insert(key, path.to_owned());
         }
+    }
+}
+
+impl TransformCache for MokaTransformCache {
+    fn get(&self, key: &CacheKey) -> Option<CachedResponse> {
+        self.inner.get(key).map(|entry| entry.response)
+    }
+
+    fn get_for_alpha(&self, key: &CacheKey, source_has_alpha: bool) -> Option<CachedResponse> {
+        self.inner
+            .get(key)
+            .filter(|entry| entry.source_has_alpha == Some(source_has_alpha))
+            .map(|entry| entry.response)
+    }
+
+    fn put(&self, key: CacheKey, path: &str, response: CachedResponse) {
+        self.insert(
+            key,
+            path,
+            CacheEntry {
+                response,
+                source_has_alpha: None,
+            },
+        );
+    }
+
+    fn put_with_alpha(
+        &self,
+        key: CacheKey,
+        path: &str,
+        response: CachedResponse,
+        source_has_alpha: bool,
+    ) {
+        self.insert(
+            key,
+            path,
+            CacheEntry {
+                response,
+                source_has_alpha: Some(source_has_alpha),
+            },
+        );
     }
 
     fn invalidate(&self, key: &CacheKey) {

@@ -20,6 +20,7 @@ thiserror = "1"
 envy = "0.4"
 url = { version = "2", features = ["serde"] }
 libvips = "1.7.3"
+mediatype = "0.23"
 # Unit 2 — S3 Storage Backend
 aws-config = { version = "1", default-features = false, features = ["rustls", "rt-tokio", "behavior-version-latest"] }
 aws-sdk-s3 = { version = "1", default-features = false, features = ["rustls", "rt-tokio", "behavior-version-latest"] }

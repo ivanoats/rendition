@@ -3,7 +3,7 @@
 ## Project Information
 - **Project Type**: Brownfield
 - **Start Date**: 2026-04-09T00:00:00Z
-- **Current Stage**: CONSTRUCTION - Units 1–3 complete. Unit 4 (Transform Pipeline Enhancements) is next.
+- **Current Stage**: CONSTRUCTION - Unit 4 (Transform Pipeline Enhancements) in progress.
 
 ## Workspace State
 - **Existing Code**: Yes
@@ -78,7 +78,9 @@
   - **Tests**: 67 lib tests passing (incl. 3 proptest invariants); 105 total across all suites
   - **Clippy**: clean (-D warnings)
   - **Artifacts**: aidlc-docs/construction/transform-cache/
-- [ ] Unit 4 - Transform Pipeline Enhancements - PENDING
+- [ ] Unit 4 - Transform Pipeline Enhancements - IN PROGRESS
+  - [x] FR-15 - Automatic format negotiation with `fmt=auto`, per-format caching, and `Vary: Accept`.
+  - [ ] Sharpening, watermark compositing, preset resolution, smart crop, and HTTP byte-range delivery.
 - [ ] Unit 5 - Embargo + Admin API - PENDING
 - [ ] Unit 6 - Middleware - PENDING
 - [ ] Unit 7 - Observability & Ops - PENDING

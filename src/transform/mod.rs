@@ -4,14 +4,18 @@
 //! format conversion, quality adjustment.  Built on libvips for fast,
 //! memory-efficient processing of large images.
 
+mod negotiate;
+pub(crate) use negotiate::{negotiate_format, AutoFormats};
+
 use anyhow::{anyhow, Context};
 #[cfg(test)]
 use libvips::ops::BlackOptions;
 use libvips::{
     ops::{
-        self, ForeignHeifCompression, HeifsaveBufferOptions, JpegsaveBufferOptions, ResizeOptions,
+        self, ForeignHeifCompression, HeifsaveBufferOptions, HeifsaveTargetOptions,
+        JpegsaveBufferOptions, ResizeOptions,
     },
-    VipsApp, VipsImage,
+    VipsApp, VipsImage, VipsTarget,
 };
 use std::ffi::CString;
 use std::sync::OnceLock;
@@ -28,7 +32,7 @@ pub struct TransformParams {
     pub hei: Option<u32>,
     /// Fit mode: `crop`, `fit`, `stretch`, `fill`, `constrain` (default: `constrain`).
     pub fit: Option<String>,
-    /// Output format: `webp`, `avif`, `jpeg`, `png` (default: `jpeg`).
+    /// Output format: `webp`, `avif`, `jpeg`, `png`, or `auto` (default: source format).
     pub fmt: Option<String>,
     /// Quality 1–100 for lossy formats (default: 85).
     pub qlt: Option<u8>,
@@ -98,18 +102,34 @@ pub(crate) fn ensure_vips() {
 // NULL pointer without checking — triggering an unrecoverable, non-unwinding
 // `SIGABRT` via Rust's UB checks.
 //
-// To avoid this we probe support before invoking the saver. The probe uses
-// `vips_foreign_find_save_buffer`, which is a pure capability check: it
-// returns the saver function name (non-null) if a saver exists for the
-// given suffix, or NULL otherwise. It does not invoke the saver itself,
-// so it cannot trigger the `new_byte_array` bug.
+// Check for a registered buffer saver before encoding. HEIF registration
+// alone does not guarantee that libheif has an AV1 encoder installed.
 
 /// Returns `true` if libvips on this host can save AVIF images.
 ///
 /// The result is cached after the first call.
 pub fn avif_supported() -> bool {
     static AVIF: OnceLock<bool> = OnceLock::new();
-    *AVIF.get_or_init(|| save_buffer_supported(".avif"))
+    *AVIF.get_or_init(|| {
+        // libvips can register only .heif/.heic for its buffer saver even when it encodes AV1.
+        if !save_buffer_supported(".heif") {
+            return false;
+        }
+        // A memory target reports a missing codec via Result without exposing a null buffer.
+        let probe = || {
+            let image = ops::black(8, 8)?;
+            let target = VipsTarget::new_to_memory()?;
+            ops::heifsave_target_with_opts(
+                &image,
+                &target,
+                &HeifsaveTargetOptions {
+                    compression: ForeignHeifCompression::Av1,
+                    ..Default::default()
+                },
+            )
+        };
+        probe().is_ok()
+    })
 }
 
 /// Returns `true` if libvips on this host can save WebP images.
@@ -150,28 +170,69 @@ pub async fn apply(
     params: TransformParams,
     original_content_type: &str,
 ) -> anyhow::Result<(Vec<u8>, &'static str)> {
+    let formats =
+        (params.fmt.as_deref() == Some("auto")).then(|| negotiate_format(&Default::default()));
+    let result = apply_for_request(source, params, original_content_type, formats).await?;
+    Ok((result.data, result.content_type))
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("no acceptable output format")]
+pub(crate) struct NoAcceptableFormat;
+
+pub(crate) struct TransformedImage {
+    pub data: Vec<u8>,
+    pub content_type: &'static str,
+    pub params: TransformParams,
+    pub source_has_alpha: bool,
+}
+
+pub(crate) async fn apply_for_request(
+    source: Vec<u8>,
+    params: TransformParams,
+    original_content_type: &str,
+    formats: Option<AutoFormats>,
+) -> anyhow::Result<TransformedImage> {
     let original_content_type = original_content_type.to_owned();
-    tokio::task::spawn_blocking(move || apply_blocking(source, params, &original_content_type))
-        .await
-        .context("transform task panicked")?
+    tokio::task::spawn_blocking(move || {
+        apply_blocking(source, params, &original_content_type, formats)
+    })
+    .await
+    .context("transform task panicked")?
 }
 
 // ---- Core (synchronous) transform logic ------------------------------------
 
 fn apply_blocking(
     source: Vec<u8>,
-    params: TransformParams,
+    mut params: TransformParams,
     original_content_type: &str,
-) -> anyhow::Result<(Vec<u8>, &'static str)> {
+    formats: Option<AutoFormats>,
+) -> anyhow::Result<TransformedImage> {
     ensure_vips();
 
     let image = VipsImage::new_from_buffer(&source, "").context("failed to decode source image")?;
+    let source_has_alpha = image.image_hasalpha();
+    if let Some(formats) = formats {
+        params.fmt = Some(
+            formats
+                .for_source(source_has_alpha)
+                .ok_or(NoAcceptableFormat)?
+                .to_owned(),
+        );
+    }
 
     let image = apply_crop(image, &params)?;
     let image = apply_resize(image, &params)?;
     let image = apply_rotation(image, &params)?;
     let image = apply_flip(image, &params)?;
-    encode(image, &params, original_content_type)
+    let (data, content_type) = encode(image, &params, original_content_type)?;
+    Ok(TransformedImage {
+        data,
+        content_type,
+        params,
+        source_has_alpha,
+    })
 }
 
 fn apply_crop(image: VipsImage, params: &TransformParams) -> anyhow::Result<VipsImage> {
