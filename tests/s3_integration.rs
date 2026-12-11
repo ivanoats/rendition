@@ -110,7 +110,7 @@ async fn put_fixture(endpoint: &str, bucket: &str, key: &str, body: &[u8], conte
         .expect("put_object");
 }
 
-fn cdn(storage: S3Storage) -> axum_test::TestServer {
+fn cdn(storage: S3Storage, max_payload_bytes: u64) -> axum_test::TestServer {
     use rendition::{api, cache::MokaTransformCache, metrics::Metrics};
     use std::{sync::Arc, time::Duration};
     axum_test::TestServer::new(api::router(api::AppState {
@@ -119,6 +119,7 @@ fn cdn(storage: S3Storage) -> axum_test::TestServer {
         embargo: None,
         embargo_info_link: None,
         max_dimension: rendition::config::AppConfig::default().max_dimension,
+        max_payload_bytes,
         cache: Arc::new(MokaTransformCache::new(10, Duration::from_secs(60))),
         metrics: Arc::new(Metrics::new()),
     }))
@@ -164,7 +165,7 @@ async fn cdn_composites_a_watermark_from_the_same_bucket() {
         put_fixture(&ep, &bucket, key, png.get_ref(), "image/png").await;
     }
 
-    let server = cdn(storage);
+    let server = cdn(storage, 1024);
     let response = server
         .get("/cdn/product/base.png")
         .add_query_param("layer", "brand/logo.png")
@@ -175,6 +176,43 @@ async fn cdn_composites_a_watermark_from_the_same_bucket() {
         .to_rgb8();
     assert_eq!(*output.get_pixel(1, 1), logo);
     assert_eq!(*output.get_pixel(0, 0), background);
+}
+
+#[tokio::test]
+#[ignore = "requires LocalStack — run with `cargo test -- --ignored`"]
+async fn cdn_bounds_both_s3_image_inputs_without_opening_the_breaker() {
+    use axum::http::StatusCode;
+    use image::{ImageFormat, RgbImage};
+    use std::io::Cursor;
+    let ep = endpoint().await;
+    let (bucket, storage) = fresh_bucket_and_storage().await;
+    let mut png = Cursor::new(Vec::new());
+    RgbImage::new(2, 2)
+        .write_to(&mut png, ImageFormat::Png)
+        .unwrap();
+    let exact = png.into_inner();
+    let limit = exact.len() as u64;
+    let mut large = exact.clone();
+    large.push(0);
+    put_fixture(&ep, &bucket, "exact.png", &exact, "image/png").await;
+    put_fixture(&ep, &bucket, "large.png", &large, "image/png").await;
+
+    let server = cdn(storage.clone(), limit);
+    server
+        .get("/cdn/large.png")
+        .await
+        .assert_status(StatusCode::PAYLOAD_TOO_LARGE);
+    server
+        .get("/cdn/exact.png")
+        .add_query_param("layer", "large.png")
+        .await
+        .assert_status(StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(storage.is_healthy());
+    server
+        .get("/cdn/exact.png")
+        .add_query_param("layer", "exact.png")
+        .await
+        .assert_status_ok();
 }
 
 #[tokio::test]
@@ -192,7 +230,7 @@ async fn cdn_serves_native_s3_video_ranges_with_the_complete_length() {
         "application/octet-stream",
     )
     .await;
-    let server = cdn(storage);
+    let server = cdn(storage, 1024);
     let path = "/cdn/video/show.mp4";
     let head = server.method(Method::HEAD, path).await;
     head.assert_status_ok();

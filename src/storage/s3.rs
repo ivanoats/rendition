@@ -213,10 +213,14 @@ impl S3Storage {
             .map_err(classify_get_object_error)
     }
 
-    async fn fetch_get(&self, key: &str) -> Result<Asset, StorageError> {
+    async fn fetch_get(&self, key: &str, max_bytes: u64) -> Result<Asset, StorageError> {
         let out = self.get_object(key, None, None).await?;
         let returned_ct = out.content_type().map(|s| s.to_string());
-        let bytes = collect_body(out.body).await?;
+        let size_hint = out
+            .content_length()
+            .and_then(|length| u64::try_from(length).ok());
+        let bytes =
+            super::media::read_bounded(out.body.into_async_read(), size_hint, max_bytes).await?;
         let size = bytes.len();
         Ok(Asset {
             content_type: resolve_content_type(returned_ct.as_deref(), key),
@@ -356,8 +360,12 @@ impl StorageBackend for S3Storage {
         }
     }
 
-    #[instrument(skip(self), fields(backend = "s3", op = "get"))]
     async fn get(&self, path: &str) -> Result<Asset, StorageError> {
+        self.get_limited(path, u64::MAX).await
+    }
+
+    #[instrument(skip(self), fields(backend = "s3", op = "get"))]
+    async fn get_limited(&self, path: &str, max_bytes: u64) -> Result<Asset, StorageError> {
         let started = Instant::now();
         let key = match compose_key(&self.prefix, path) {
             Ok(k) => k,
@@ -368,7 +376,7 @@ impl StorageBackend for S3Storage {
         };
         let result = self
             .circuit_breaker
-            .call(self.with_retries("get", || self.fetch_get(&key)))
+            .call(self.with_retries("get", || self.fetch_get(&key, max_bytes)))
             .await;
         self.record("get", outcome_of(&result), started);
         result
@@ -446,6 +454,7 @@ fn outcome_of<T>(result: &Result<T, StorageError>) -> Outcome {
     match result {
         Ok(_) => Outcome::Success,
         Err(StorageError::NotFound) => Outcome::NotFound,
+        Err(StorageError::TooLarge) => Outcome::TooLarge,
         Err(StorageError::Unavailable { .. }) => Outcome::Unavailable,
         Err(StorageError::Timeout { .. }) => Outcome::Timeout,
         Err(StorageError::CircuitOpen) => Outcome::CircuitOpen,

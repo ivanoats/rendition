@@ -228,6 +228,7 @@ async fn cdn_denies_images_video_head_and_ranges_before_touching_media_or_transf
         ))),
         embargo_info_link: None,
         max_dimension: 4096,
+        max_payload_bytes: rendition::config::AppConfig::default().max_payload_bytes,
         cache: Arc::new(MokaTransformCache::new(10, TTL)),
         metrics: metrics.clone(),
     }))

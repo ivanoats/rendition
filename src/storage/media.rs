@@ -3,6 +3,30 @@ use futures_util::stream::{self, Stream};
 use std::{io, ops::Range, pin::Pin, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
+/// Reject known oversize inputs before reading. Probe one byte past the
+/// boundary so a missing or stale length cannot bypass the limit.
+pub(super) async fn read_bounded(
+    reader: impl AsyncRead + Unpin,
+    reported_size: Option<u64>,
+    max_bytes: u64,
+) -> Result<Vec<u8>, super::StorageError> {
+    if reported_size.is_some_and(|size| size > max_bytes) {
+        return Err(super::StorageError::TooLarge);
+    }
+    let mut data = Vec::new();
+    reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut data)
+        .await
+        .map_err(|err| super::StorageError::Other {
+            source: Box::new(err),
+        })?;
+    if data.len() as u64 > max_bytes {
+        return Err(super::StorageError::TooLarge);
+    }
+    Ok(data)
+}
+
 /// Bytes requested from one representation. End positions are inclusive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ByteSelection {
@@ -114,6 +138,30 @@ impl MediaRead {
 mod tests {
     use super::*;
     use futures_util::{pin_mut, TryStreamExt};
+
+    #[tokio::test]
+    async fn bounded_input_checks_reported_and_streamed_sizes() {
+        use super::super::StorageError;
+
+        let mut reader = io::Cursor::new(b"0123456789");
+        assert_eq!(
+            read_bounded(&mut reader, Some(10), 4).await,
+            Err(StorageError::TooLarge)
+        );
+        assert_eq!(reader.position(), 0);
+        for reported in [None, Some(2)] {
+            reader.set_position(0);
+            assert_eq!(
+                read_bounded(&mut reader, reported, 4).await,
+                Err(StorageError::TooLarge)
+            );
+            assert_eq!(reader.position(), 5);
+        }
+        assert_eq!(
+            read_bounded(&b"1234"[..], Some(4), 4).await.unwrap(),
+            b"1234"
+        );
+    }
 
     #[tokio::test]
     async fn checksum_error_at_eof_withholds_last_chunk_and_records_failure() {
