@@ -18,7 +18,7 @@ Nothing else can start until this unit is complete and tested.
 **Deliverables:**
 
 - `src/config.rs` — `AppConfig` struct with all `RENDITION_*` fields; nested
-  `S3Config` and `OidcConfig`; `envy::prefixed("RENDITION_")` loading;
+  `S3Settings` and `OidcConfig`; `envy::prefixed("RENDITION_")` loading;
   `validate()` for cross-field rules
 - `tests/config_test.rs` — unit tests for valid configs, missing required
   fields, invalid types; proptest round-trips for valid env var sets
@@ -50,7 +50,7 @@ for fault isolation.
 - `src/storage/circuit_breaker.rs` — `CircuitBreaker` with configurable
   threshold and cooldown; `is_open() -> bool` for health checks
 - Integration tests using `testcontainers-rs` + LocalStack S3
-- `S3Config` fields wired from `AppConfig` (Unit 1)
+- `S3Settings` fields wired from `AppConfig` (Unit 1)
 
 **Acceptance criteria:**
 
@@ -75,12 +75,12 @@ requests bypass libvips entirely.
 **Deliverables:**
 
 - `src/cache.rs` — `TransformCache` trait; `MokaTransformCache` implementation;
-  `CacheKey = [u8; 32]`; `compute_cache_key(path, params, format) -> CacheKey`
+  `CacheKey = [u8; 32]`; `compute_cache_key(path, params) -> Option<CacheKey>`
   using SHA-256
 - `AppState` updated to include `Arc<dyn TransformCache>`
 - `serve_asset` wired: cache lookup before storage fetch; cache store after
   transform (skip on embargo)
-- Prometheus counters: `rendition_cache_hits_total`, `rendition_cache_misses_total`
+- In-process cache hit and miss counters. Unit 7 exports them through Prometheus.
 - Proptest: `compute_cache_key` is deterministic for identical inputs; distinct
   for differing inputs
 
@@ -105,9 +105,7 @@ video byte-range delivery.
 
 **Deliverables:**
 
-- `src/transform/mod.rs` — `negotiate_format(accept, has_alpha) -> ImageFormat`;
-  `ImageFormat::Auto` variant; `TransformParams` extended with `sharp`,
-  `unsharp`, `layer`, `layer_pos`, `layer_opacity`, `preset` fields
+- `src/transform/negotiate.rs` uses Accept preferences, available codecs and source alpha to select an output format. `TransformParams` accepts sharpening, watermark and named preset options.
 - `src/transform/` — sharpening, watermark
   compositing step (`ops::composite`); `fit=smart` via `ops::smartcrop`
 - `src/api/mod.rs` — `serve_asset` extended with: preset resolution via
@@ -146,9 +144,7 @@ CDN-path enforcement returning `HTTP 451`.
 - `src/embargo/store.rs` uses Fred and sets absolute millisecond expiry on `embargo:<path>`. Presets and audit records survive embargo expiry.
 - `src/preset/mod.rs` and `src/preset/redis_store.rs` — `PresetStore` trait
   and `RedisPresetStore` sharing the Redis connection pool
-- `src/admin/` — `admin_router()` bound to `RENDITION_ADMIN_BIND_ADDR`;
-  `AuthLayer` (OIDC JWT via `jsonwebtoken` + JWKS cache, and SHA-256 API key);
-  `embargo_handlers`, `preset_handlers`, `purge_handlers`
+- `src/admin/` supplies the authenticated embargo, preset and purge routes on `RENDITION_ADMIN_BIND_ADDR`. OIDC tokens use cached signing keys. Service keys are compared against SHA-256 digests.
 - `serve_asset` wired: `EmbargoEnforcer::check()` before every CDN request;
   `451` response; embargo results must not enter transform cache
 - Atomic Redis audit entry and structured log with request ID for every successful embargo mutation.

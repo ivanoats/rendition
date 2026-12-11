@@ -14,7 +14,7 @@ acceptance test type.
 | FR-02: Fail-fast on missing required vars | `AppConfig::validate()` | Unit |
 | FR-02: Fail-fast on invalid var values | `envy` + `validate()` | Unit |
 | FR-02: S3 fields required only when `RENDITION_STORAGE_BACKEND=s3` | `validate()` cross-field | Unit |
-| FR-02: OIDC fields validated when OIDC is configured | `OidcConfig::validate()` | Unit |
+| FR-02: OIDC fields validated when OIDC is configured | `AppConfig::validate()` | Unit |
 | NFR-02 (PBT): Valid env var sets always produce valid `AppConfig` | `AppConfig` | Proptest |
 | NFR-02 (PBT): Invalid sets always fail with typed error | `AppConfig::load()` | Proptest |
 
@@ -26,7 +26,7 @@ acceptance test type.
 |---|---|---|
 | FR-01: `S3Storage::get` fetches bytes from S3 | `S3Storage` | Integration (LocalStack) |
 | FR-01: `S3Storage::exists` uses `HeadObject` (no body) | `S3Storage` | Integration |
-| FR-01: S3 endpoint configurable for MinIO / R2 | `S3Config::endpoint` | Integration |
+| FR-01: S3 endpoint configurable for MinIO / R2 | `S3Settings::s3_endpoint` | Integration |
 | FR-01: No AWS SDK types outside `src/storage/s3.rs` | Module boundary | Compile-time |
 | FR-10: Replace `todo!()` panics with typed errors | `S3Storage` | Unit |
 | QA-02 (reliability): Circuit breaker opens after threshold errors | `CircuitBreaker` | Unit |
@@ -59,7 +59,7 @@ acceptance test type.
 |---|---|---|
 | FR-15: `fmt=auto` selects best format from `Accept` header | `negotiate_format()` | Unit |
 | FR-15: `Vary: Accept` set on `fmt=auto` responses | `serve_asset` | Integration |
-| FR-15: Preference order AVIF → WebP → JPEG | `negotiate_format()` | Unit |
+| FR-15: Accept quality, codec availability and source alpha select the output | `negotiate_format()` | Unit |
 | FR-16: `sharp=1` applies default unsharp mask | `apply_blocking` sharpen step | Integration |
 | FR-16: `unsharp=r,s,a,t` applies full unsharp mask | `apply_blocking` | Integration |
 | FR-16: Sharpening applied after resize, before encode | Pipeline order | Unit |
@@ -70,10 +70,10 @@ acceptance test type.
 | FR-18: Explicit URL params override preset defaults | `resolve_params()` | Unit |
 | FR-19: `fit=smart` uses libvips `smartcrop` | `apply_blocking` resize step | Integration |
 | FR-22: `Range: bytes=start-end` returns `206 Partial Content` | `serve_asset` | Integration |
-| FR-22: `Accept-Ranges: bytes` on all asset responses | `serve_asset` | Integration |
+| FR-22: `Accept-Ranges: bytes` on successful image and video responses | `serve_asset` | Integration |
 | FR-22: Multi-range request returns `416` | `serve_asset` | Unit |
 | FR-22: `S3Storage::get_range` uses S3 native range fetch | `S3Storage` | Integration |
-| FR-09: Validation of all new params | `TransformParams::validate()` | Unit + proptest |
+| FR-09: Transform-specific validation, with uniform input checks assigned to Unit 6 | `TransformParams::validate()` | Unit + proptest |
 | NFR-02 (PBT): Output dimensions satisfy fit-mode invariants | `apply_blocking` | Proptest |
 | NFR-02 (PBT): `fmt=auto` always produces a valid format | `negotiate_format` | Proptest |
 
