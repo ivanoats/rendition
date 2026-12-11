@@ -1,4 +1,7 @@
-//! Shared inbound request limits for the CDN and admin listeners.
+//! HTTP middleware shared by the CDN and admin listeners.
+mod request_trace;
+pub(crate) use request_trace::trace_requests;
+
 use axum::{
     body::{Body, HttpBody},
     extract::{DefaultBodyLimit, MatchedPath, Request, State},

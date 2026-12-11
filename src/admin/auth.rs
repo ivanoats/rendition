@@ -2,7 +2,7 @@ use super::oidc::Oidc;
 use crate::{config::AppConfig, embargo::AuditActor};
 use axum::{
     extract::{MatchedPath, Request, State},
-    http::{header, HeaderValue, StatusCode},
+    http::{header, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -106,23 +106,4 @@ pub(super) async fn authorize(
             response
         }
     }
-}
-
-pub(super) async fn correlate(mut request: Request, next: Next) -> Response {
-    let request_id = request
-        .headers()
-        .get("x-request-id")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| Uuid::parse_str(v).ok())
-        .unwrap_or_else(Uuid::new_v4);
-    request.extensions_mut().insert(request_id);
-    let mut response = next.run(request).await;
-    response.headers_mut().insert(
-        "x-request-id",
-        HeaderValue::from_str(&request_id.to_string()).expect("UUID is ASCII"),
-    );
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
 }

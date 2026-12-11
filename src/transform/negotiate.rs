@@ -23,9 +23,12 @@ pub(crate) async fn negotiate_format(headers: &HeaderMap) -> AutoFormats {
     static FORMATS: tokio::sync::OnceCell<(bool, bool)> = tokio::sync::OnceCell::const_new();
     let &(avif, webp) = FORMATS
         .get_or_init(|| async {
-            tokio::task::spawn_blocking(|| (super::avif_supported(), super::webp_supported()))
-                .await
-                .expect("encoder capability probe panicked")
+            let span = tracing::Span::current();
+            tokio::task::spawn_blocking(move || {
+                span.in_scope(|| (super::avif_supported(), super::webp_supported()))
+            })
+            .await
+            .expect("encoder capability probe panicked")
         })
         .await;
     let values = headers.get_all(header::ACCEPT);

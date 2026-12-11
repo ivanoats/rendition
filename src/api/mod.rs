@@ -85,7 +85,7 @@ impl<S> AppState<S> {
             Ok(None) => return None,
             Ok(Some(record)) => {
                 self.metrics.record_embargo_rejection();
-                tracing::info!(asset_path = path, embargo_until = %record.embargo_until, "CDN request blocked by embargo");
+                tracing::info!(asset_sha256 = %crate::embargo::audit_fingerprint(path), embargo_until = %record.embargo_until, "CDN request blocked by embargo");
                 (
                     StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
                     "asset unavailable",
@@ -182,7 +182,10 @@ async fn preset_defaults(
         Ok(Some(params)) => Ok(params),
         Ok(None) => Err((StatusCode::NOT_FOUND, "preset not found")),
         Err(err) => {
-            tracing::error!(preset = name, "preset lookup failed: {err:#}");
+            // The concrete Redis error has a safe Display message. Other preset
+            // adapters may return arbitrary backend text.
+            let cause = err.downcast_ref::<preset::PresetError>();
+            tracing::error!(cause = %cause.map_or_else(|| "adapter error".to_owned(), ToString::to_string), "preset store lookup failed");
             Err((StatusCode::SERVICE_UNAVAILABLE, "preset store unavailable"))
         }
     }
@@ -313,7 +316,13 @@ async fn serve_variant<S: StorageBackend>(
             (StatusCode::NOT_ACCEPTABLE, "no acceptable output format").into_response()
         }
         Err(err) => {
-            tracing::error!("transform error for {asset_path}: {err:#}");
+            // Only service-defined contexts are safe to log. Decoder errors can
+            // contain arbitrary metadata from the source image.
+            let stage = err
+                .downcast_ref::<&'static str>()
+                .copied()
+                .unwrap_or("image transform");
+            tracing::error!(stage, "transform failed");
             // Map "format unsupported by this libvips build" errors to 415,
             // distinguishing client-driven format requests from server faults.
             let msg = err.to_string();
@@ -326,17 +335,9 @@ async fn serve_variant<S: StorageBackend>(
     }
 }
 
-/// Map a [`StorageError`] to an HTTP response.
-///
-/// Full detail is logged server-side via `tracing::error!`; the HTTP
-/// response carries only a generic status text so AWS request IDs,
-/// bucket names, and internal error chains stay inside the server
-/// (SECURITY-09 hardening). Unit 4 will refine the mapping when it
-/// owns the request handler; this implementation is the minimum needed
-/// to keep the existing project compiling after the `StorageBackend`
-/// trait return-type change.
+/// Log the storage outcome without including object keys or upstream error payloads.
 fn storage_error_response(asset_path: &str, err: StorageError) -> Response {
-    tracing::error!("storage error fetching {asset_path}: {err:#}");
+    tracing::error!(outcome = ?err.outcome(), "storage read failed");
     match err {
         StorageError::NotFound => (
             StatusCode::NOT_FOUND,

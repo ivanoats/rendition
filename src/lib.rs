@@ -24,7 +24,6 @@ use preset::{NoopPresetStore, PresetStore, RedisPresetStore};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use storage::{LocalStorage, S3Storage, StorageBackend};
-use tower_http::trace::TraceLayer;
 
 /// Error returned from [`build_app`] when a backend fails to initialise.
 #[derive(Debug, thiserror::Error)]
@@ -130,11 +129,10 @@ async fn build_routers_with_presets(
             wire_router(storage, config, presets, embargo, info_link, cache)
         }
     };
-    use middleware::{check_body_length, limit_body_reads, Listener};
+    use middleware::{check_body_length, limit_body_reads, trace_requests, Listener};
     let router = limit_body_reads(router, config, Listener::Cdn);
-    let router =
-        check_body_length(router, config.max_payload_bytes).layer(TraceLayer::new_for_http());
-    Ok((router, admin))
+    let router = check_body_length(router, config.max_payload_bytes);
+    Ok((trace_requests(router, Listener::Cdn), admin))
 }
 
 fn wire_router<S>(

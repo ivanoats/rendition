@@ -254,6 +254,12 @@ HEAD returns the full response headers and an empty body. Requests with
 `If-Range` receive the full representation because the CDN currently emits
 no matching validator.
 
+## Request IDs and access logs
+
+Both listeners return `X-Request-Id` on success and error responses. Send one UUID to correlate a request with an upstream service. Rendition normalizes valid UUIDs to hyphenated form and generates a UUID v4 for missing, malformed or duplicate values.
+
+Rendition writes JSON logs to stdout. Each `rendition::http` response event records the status and `latency_us` through response headers. Its request span identifies the listener, method, matched route template and request ID. Unmatched routes use `<unmatched>`. This keeps asset names, query strings and credentials out of access records. Set `RUST_LOG` to control verbosity.
+
 ## Embargo storage
 
 Set `RENDITION_REDIS_URL` to enable embargo enforcement on the CDN. Rendition
@@ -327,7 +333,7 @@ embargo expiry and lifting. Standalone Redis uses `embargo-audit`. Cluster mode
 uses streams named `embargo-audit:{tag}` in the records' hash slots. The API
 exposes no audit edit or deletion routes. Configure Redis persistence, backup
 and retention for the audit history. Each mutation also emits a structured
-`rendition::audit` event. The response carries the correlation UUID in
+`rendition::audit` event with fingerprints of its asset and actor. The Redis audit retains their original values. The response carries the correlation UUID in
 `X-Request-Id`.
 
 ### Preset endpoints
