@@ -3,7 +3,7 @@
 ## Project Information
 - **Project Type**: Brownfield
 - **Start Date**: 2026-04-09T00:00:00Z
-- **Current Stage**: CONSTRUCTION - Unit 5 (Embargo + Admin API) complete. Unit 6 (Middleware) has started on a feature branch.
+- **Current Stage**: CONSTRUCTION - Unit 6 (Middleware) in progress.
 
 ## Workspace State
 - **Existing Code**: Yes
@@ -102,5 +102,9 @@ Keep the seven units. Unit 6 owns the origin HTTP contract, including the remain
     - 192 default tests, 9 Redis tests and 11 LocalStack tests passed. A live three-primary Redis Cluster test created, listed, updated and deleted 40 presets across all three primaries.
   - [x] SVC-06 - Authenticated cache purge removes variants by source or watermark path on the receiving instance. In-flight transforms cannot repopulate the cache after a purge.
     - 193 default tests, 10 Redis integration tests and 11 LocalStack tests passed. The purge test verified authentication, all-or-nothing path validation, immediate eviction and preservation of unrelated variants. Formatting, Clippy and the build passed.
-- [ ] Unit 6 - Middleware - IN PROGRESS (FR-04 inbound request limits)
+- [ ] Unit 6 - Middleware - IN PROGRESS
+  - [x] FR-04 - Enforce the configured inbound body limit on the public and admin listeners. Reject oversized declared or streamed bodies with 413 before dispatch and accept authenticated JSON at the configured boundary.
+    - Router tests cover bodyless routes, missing routes, chunked uploads, the configured limit above Axum’s 2 MiB extractor default, and absence of writes after rejection.
+  - [ ] QA-04 - Bound stored source image and watermark reads before transformation.
+  - [ ] Complete rate limiting, security headers, request tracing and correlation, error hardening, uniform transform validation and public CDN cache headers.
 - [ ] Unit 7 - Observability & Ops - PENDING

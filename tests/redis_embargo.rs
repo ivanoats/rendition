@@ -760,3 +760,50 @@ async fn admin_purge_removes_cached_sources_and_watermark_dependents() {
     branded().await.assert_status_not_found();
     cdn.get("/cdn/second.png").await.assert_status_ok();
 }
+
+#[tokio::test]
+#[ignore = "requires a Redis testcontainer"]
+async fn admin_limit_checks_chunked_json_before_writing() {
+    use axum::{body::Body, http::Request};
+    use bytes::Bytes;
+    use futures_util::stream;
+    use sha2::{Digest, Sha256};
+    use std::convert::Infallible;
+    use tower::Service;
+
+    let redis = redis().await;
+    let token = uuid::Uuid::new_v4().to_string();
+    // Above Axum's default 2 MiB extractor limit.
+    let limit = 2 * 1024 * 1024 + 256;
+    let config = AppConfig {
+        max_payload_bytes: limit as u64,
+        redis_url: Some(redis_url(&redis).await),
+        redis_allow_plaintext: true,
+        admin_api_keys: vec![hex::encode(Sha256::digest(token.as_bytes()))],
+        ..Default::default()
+    };
+    let (_, admin) = rendition::build_routers(&config).await.unwrap();
+    let admin = admin.unwrap();
+    for (name, extra, expected) in [
+        ("oversize", 1, StatusCode::PAYLOAD_TOO_LARGE),
+        ("boundary", 0, StatusCode::CREATED),
+    ] {
+        let json = serde_json::json!({"name":name, "params":{"wid":10}}).to_string();
+        let padding = Bytes::from(vec![b' '; limit + extra - json.len()]);
+        let body = Body::from_stream(stream::iter([
+            Ok::<_, Infallible>(Bytes::from(json)),
+            Ok(padding),
+        ]));
+        let request = Request::post("/admin/presets")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .unwrap();
+        let reply = admin.clone().as_service().call(request).await.unwrap();
+        assert_eq!(reply.status(), expected);
+        assert!(uuid::Uuid::parse_str(reply.headers()["x-request-id"].to_str().unwrap()).is_ok());
+        assert_eq!(reply.headers()[header::CACHE_CONTROL], "no-store");
+    }
+    assert_eq!(cli(&redis, &["EXISTS", "preset:oversize"]).await, "0");
+    assert_eq!(cli(&redis, &["EXISTS", "preset:boundary"]).await, "1");
+}

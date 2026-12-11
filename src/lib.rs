@@ -9,6 +9,7 @@ pub mod cache;
 pub mod config;
 pub mod embargo;
 pub mod metrics;
+mod middleware;
 pub mod preset;
 pub mod storage;
 pub mod transform;
@@ -129,7 +130,11 @@ async fn build_routers_with_presets(
             wire_router(storage, config, presets, embargo, info_link, cache)
         }
     };
-    Ok((router, admin))
+    use middleware::{limit_requests, Listener};
+    Ok((
+        limit_requests(router, config.max_payload_bytes, Listener::Cdn),
+        admin,
+    ))
 }
 
 fn wire_router<S>(
