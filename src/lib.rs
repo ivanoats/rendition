@@ -156,6 +156,7 @@ where
         cache,
         metrics: Arc::new(Metrics::new()),
         max_dimension: config.max_dimension,
+        max_payload_bytes: config.max_payload_bytes,
     };
     Router::new()
         .route("/health", get(health_check))

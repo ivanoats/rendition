@@ -3,6 +3,30 @@ use futures_util::stream::{self, Stream};
 use std::{io, ops::Range, pin::Pin, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
+/// Reject known oversize inputs before reading. Probe one byte past the
+/// boundary so a missing or stale length cannot bypass the limit.
+pub(super) async fn read_bounded(
+    reader: impl AsyncRead + Unpin,
+    reported_size: Option<u64>,
+    max_bytes: u64,
+) -> Result<Vec<u8>, super::StorageError> {
+    if reported_size.is_some_and(|size| size > max_bytes) {
+        return Err(super::StorageError::TooLarge);
+    }
+    let mut data = Vec::new();
+    reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut data)
+        .await
+        .map_err(|err| super::StorageError::Other {
+            source: Box::new(err),
+        })?;
+    if data.len() as u64 > max_bytes {
+        return Err(super::StorageError::TooLarge);
+    }
+    Ok(data)
+}
+
 /// Bytes requested from one representation. End positions are inclusive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ByteSelection {
@@ -114,6 +138,36 @@ impl MediaRead {
 mod tests {
     use super::*;
     use futures_util::{pin_mut, TryStreamExt};
+
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn bounded_input_checks_reported_and_streamed_sizes(
+            payload in prop::collection::vec(any::<u8>(), 0..256),
+            limit in 0u64..300,
+            reported in prop::option::of(0u64..300),
+        ) {
+            let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            let length = payload.len() as u64;
+            for limit in [0, limit, length, u64::MAX] {
+                for size_hint in [None, reported, Some(length), Some(u64::MAX)] {
+                    let mut reader = io::Cursor::new(&payload);
+                    let result = runtime.block_on(read_bounded(&mut reader, size_hint, limit));
+                    if size_hint.is_some_and(|size| size > limit) {
+                        prop_assert_eq!(reader.position(), 0);
+                        prop_assert_eq!(result, Err(crate::storage::StorageError::TooLarge));
+                    } else if length > limit {
+                        prop_assert_eq!(reader.position(), limit.saturating_add(1));
+                        prop_assert_eq!(result, Err(crate::storage::StorageError::TooLarge));
+                    } else {
+                        prop_assert_eq!(reader.position(), length);
+                        prop_assert_eq!(result.unwrap(), payload.as_slice());
+                    }
+                }
+            }
+        }
+    }
 
     #[tokio::test]
     async fn checksum_error_at_eof_withholds_last_chunk_and_records_failure() {

@@ -105,6 +105,7 @@ Keep the seven units. Unit 6 owns the origin HTTP contract, including the remain
 - [ ] Unit 6 - Middleware - IN PROGRESS
   - [x] FR-04 - Enforce the configured inbound body limit on the public and admin listeners. Reject oversized declared or streamed bodies with 413 before dispatch and accept authenticated JSON at the configured boundary.
     - Router tests cover bodyless routes, missing routes, chunked uploads, the configured limit above Axum’s 2 MiB extractor default, and absence of writes after rejection. Size metadata is checked before authentication. Streamed admin bodies are read after authentication under a total read deadline. CDN tracing covers early body rejections.
-  - [ ] QA-04 - Bound stored source image and watermark reads before transformation.
+  - [x] QA-04 asset size - Check each source image and visible watermark against `RENDITION_MAX_PAYLOAD_BYTES` before transformation. Local and S3 adapters reject oversized metadata and cap the actual read. A rejection returns HTTP 413 with `Cache-Control: no-store`.
+    - 201 default tests, 12 LocalStack tests and 11 Redis tests passed. Boundary tests cover exact-limit inputs, oversized source and watermark reads, and a stream that exceeds its reported size.
   - [ ] Complete rate limiting, security headers, request tracing and correlation, error hardening, uniform transform validation and public CDN cache headers.
 - [ ] Unit 7 - Observability & Ops - PENDING

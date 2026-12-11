@@ -108,14 +108,14 @@ flowchart TD
     Public["CDN listener"] --> PublicOuter["Request ID, trace and security headers"]
     Private["Admin listener"] --> AdminOuter["Request ID, trace and security headers"]
     PublicOuter --> PublicLimit["Inbound body limit"]
-    AdminOuter --> AdminLimit["Inbound body limit"]
+    AdminOuter --> AdminLimit["Check declared and minimum body size"]
     PublicLimit --> Route{"Public route"}
     Route -->|/cdn/*| Rate["Per-IP rate limit"] --> Asset["Validate, serve media and apply cache policy"]
     Route -->|/health| Health["Health handler"]
-    AdminLimit --> Auth["Verify bearer and authorize"] --> AdminRoutes["Management routes"]
+    AdminLimit --> Auth["Verify bearer and authorize"] --> Body["Bound and time the body read"] --> AdminRoutes["Management routes"]
 ```
 
-Apply correlation and security headers across early rejections. The public asset policy preserves media ranges, negotiation and `no-store` denials. The internal listener keeps authentication and audit correlation. The first Unit 6 implementation slice is the inbound body limit. The remaining work also bounds stored image and watermark size, request duration and the number of concurrent and queued transforms. [Unit 6 acceptance criteria](../aidlc-docs/inception/plans/execution-plan.md#unit-6-acceptance)
+Apply correlation and security headers across early rejections. The public asset policy preserves media ranges, negotiation and `no-store` denials. The internal listener keeps authentication and audit correlation. Both listeners enforce the inbound body limit and time streamed reads. On an image cache miss, the local or S3 adapter checks each source and visible watermark against the same byte limit before libvips runs. The full request deadline and limits on concurrent and queued transforms remain planned. [Unit 6 acceptance criteria](../aidlc-docs/inception/plans/execution-plan.md#unit-6-acceptance)
 
 ## Deployment topology planned for Unit 7
 

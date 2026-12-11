@@ -61,6 +61,7 @@ pub struct AppState<S> {
     pub embargo: Option<Arc<EmbargoEnforcer>>,
     pub embargo_info_link: Option<HeaderValue>,
     pub max_dimension: u32,
+    pub max_payload_bytes: u64,
     /// In-process transform cache — keyed on SHA-256 of (path, params).
     pub cache: Arc<dyn TransformCache>,
     /// Operational counters (cache hits/misses, etc.).
@@ -265,13 +266,21 @@ async fn serve_variant<S: StorageBackend>(
         Err(err) => return storage_error_response(asset_path, err),
     }
 
-    let asset = match state.storage.get(asset_path).await {
+    let asset = match state
+        .storage
+        .get_limited(asset_path, state.max_payload_bytes)
+        .await
+    {
         Ok(asset) => asset,
         Err(err) => return storage_error_response(asset_path, err),
     };
 
     let layer = if let Some(mark) = params.visible_watermark() {
-        match state.storage.get(mark.path()).await {
+        match state
+            .storage
+            .get_limited(mark.path(), state.max_payload_bytes)
+            .await
+        {
             Ok(layer) => Some(layer.data),
             Err(err) => return storage_error_response(mark.path(), err),
         }
@@ -332,6 +341,12 @@ fn storage_error_response(asset_path: &str, err: StorageError) -> Response {
         StorageError::NotFound => (
             StatusCode::NOT_FOUND,
             format!("asset not found: {asset_path}"),
+        )
+            .into_response(),
+        StorageError::TooLarge => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            [(header::CACHE_CONTROL, "no-store")],
+            "image input exceeds size limit",
         )
             .into_response(),
         StorageError::InvalidPath { .. } => {
@@ -408,6 +423,7 @@ mod tests {
             embargo: None,
             embargo_info_link: None,
             max_dimension: crate::config::default_max_dimension(),
+            max_payload_bytes: crate::config::AppConfig::default().max_payload_bytes,
             cache: Arc::new(MokaTransformCache::new(100, Duration::from_secs(3600))),
             metrics: Arc::new(Metrics::new()),
         }

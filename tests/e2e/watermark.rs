@@ -191,3 +191,55 @@ async fn invalid_or_missing_layers_never_return_an_unmarked_success() {
         Rgba([255, 0, 0, 255])
     );
 }
+
+#[tokio::test]
+async fn stored_image_and_watermark_each_obey_the_configured_byte_limit() {
+    use axum::http::HeaderValue;
+    use rendition::config::AppConfig;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut image = super::FIXTURE_JPEG.to_vec();
+    let limit = image.len().max(1024);
+    image.resize(limit, 0);
+    std::fs::write(dir.path().join("source.jpg"), &image).unwrap();
+    std::fs::write(dir.path().join("mark.jpg"), &image).unwrap();
+    image.push(0);
+    std::fs::write(dir.path().join("large.jpg"), &image).unwrap();
+
+    let config = AppConfig {
+        assets_path: dir.path().into(),
+        max_payload_bytes: limit as u64,
+        ..AppConfig::default()
+    };
+    let server = axum_test::TestServer::new(rendition::build_app(&config).await.unwrap()).unwrap();
+    server
+        .get("/cdn/source.jpg")
+        .add_query_param("layer", "mark.jpg")
+        .await
+        .assert_status_ok();
+    let denied = server
+        .get("/cdn/large.jpg")
+        .add_header(header::RANGE, HeaderValue::from_static("bytes=0-1"))
+        .await;
+    denied.assert_status(StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(denied.headers()[header::CACHE_CONTROL], "no-store");
+    server
+        .get("/cdn/source.jpg")
+        .add_query_param("layer", "large.jpg")
+        .await
+        .assert_status(StatusCode::PAYLOAD_TOO_LARGE);
+    server
+        .get("/cdn/source.jpg")
+        .add_query_param("layer", "large.jpg")
+        .add_query_param("layer_opacity", "0")
+        .await
+        .assert_status_ok();
+
+    // Replacing the rejected input makes the identical composite request succeed.
+    std::fs::write(dir.path().join("large.jpg"), &image[..limit]).unwrap();
+    server
+        .get("/cdn/source.jpg")
+        .add_query_param("layer", "large.jpg")
+        .await
+        .assert_status_ok();
+}

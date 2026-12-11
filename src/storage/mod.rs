@@ -57,7 +57,7 @@ pub struct Asset {
 /// Typed errors returned by every [`StorageBackend`] method.
 ///
 /// Variants map to HTTP statuses in the request handler (Unit 4):
-/// `NotFound` → 404, `InvalidPath` → 400,
+/// `NotFound` → 404, `InvalidPath` → 400, `TooLarge` → 413,
 /// `CircuitOpen` | `Unavailable` → 503, `Timeout` → 504, `Other` → 500.
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
@@ -69,6 +69,10 @@ pub enum StorageError {
     /// Maps to HTTP 400.
     #[error("invalid path: {reason}")]
     InvalidPath { reason: String },
+
+    /// Image input exceeds the configured per-asset byte limit. Maps to HTTP 413.
+    #[error("asset exceeds size limit")]
+    TooLarge,
 
     /// Circuit breaker is open — the call was rejected without touching
     /// the backend. Maps to HTTP 503 fail-fast.
@@ -108,7 +112,7 @@ impl PartialEq for StorageError {
     fn eq(&self, other: &Self) -> bool {
         use StorageError::*;
         match (self, other) {
-            (NotFound, NotFound) => true,
+            (NotFound, NotFound) | (TooLarge, TooLarge) => true,
             (CircuitOpen, CircuitOpen) => true,
             (InvalidPath { reason: a }, InvalidPath { reason: b }) => a == b,
             (Timeout { op: a }, Timeout { op: b }) => a == b,
@@ -126,6 +130,7 @@ impl PartialEq for StorageError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Success,
+    TooLarge,
     NotFound,
     Unavailable,
     Timeout,
@@ -167,6 +172,23 @@ impl StorageMetrics for NoopMetrics {
 pub trait StorageBackend: Send + Sync {
     /// Retrieve the full asset for `path`.
     fn get(&self, path: &str) -> impl Future<Output = Result<Asset, StorageError>> + Send;
+
+    /// Read a full transform input up to and including `max_bytes`.
+    /// Streaming adapters should enforce the bound while reading. The default
+    /// checks the actual bytes supplied by existing in-memory implementations.
+    fn get_limited(
+        &self,
+        path: &str,
+        max_bytes: u64,
+    ) -> impl Future<Output = Result<Asset, StorageError>> + Send {
+        async move {
+            let asset = self.get(path).await?;
+            if asset.data.len() as u64 > max_bytes {
+                return Err(StorageError::TooLarge);
+            }
+            Ok(asset)
+        }
+    }
 
     /// Return whether the asset exists, without downloading its body.
     fn exists(&self, path: &str) -> impl Future<Output = Result<bool, StorageError>> + Send;

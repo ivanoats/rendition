@@ -59,32 +59,26 @@ impl StorageBackend for LocalStorage {
         tokio::time::timeout(self.timeout, open)
             .await
             .map_err(|_| StorageError::Timeout { op: "open_media" })?
-            .map_err(|err| match err.kind() {
-                std::io::ErrorKind::NotFound => StorageError::NotFound,
-                _ => StorageError::Other {
-                    source: Box::new(err),
-                },
-            })
+            .map_err(local_error)
     }
 
     async fn get(&self, path: &str) -> Result<Asset, StorageError> {
+        self.get_limited(path, u64::MAX).await
+    }
+
+    async fn get_limited(&self, path: &str, max_bytes: u64) -> Result<Asset, StorageError> {
         let full_path = safe_join(&self.root, path)?;
         let content_type = content_type_from_ext(path).to_string();
-        let read_fut = tokio::fs::read(&full_path);
-        let data = match tokio::time::timeout(self.timeout, read_fut).await {
-            Ok(Ok(bytes)) => bytes,
-            Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Err(StorageError::NotFound);
-            }
-            Ok(Err(err)) => {
-                return Err(StorageError::Other {
-                    source: Box::new(err),
-                });
-            }
-            Err(_elapsed) => {
-                return Err(StorageError::Timeout { op: "get" });
-            }
+        let read = async {
+            let file = tokio::fs::File::open(full_path)
+                .await
+                .map_err(local_error)?;
+            let size = file.metadata().await.map_err(local_error)?.len();
+            super::media::read_bounded(file, Some(size), max_bytes).await
         };
+        let data = tokio::time::timeout(self.timeout, read)
+            .await
+            .map_err(|_| StorageError::Timeout { op: "get" })??;
         let size = data.len();
         Ok(Asset {
             data,
@@ -115,8 +109,17 @@ impl StorageBackend for LocalStorage {
 }
 
 // ---------------------------------------------------------------------------
-// Path-safety helper
+// Path and error helpers
 // ---------------------------------------------------------------------------
+
+fn local_error(err: std::io::Error) -> StorageError {
+    match err.kind() {
+        std::io::ErrorKind::NotFound => StorageError::NotFound,
+        _ => StorageError::Other {
+            source: Box::new(err),
+        },
+    }
+}
 
 /// Validate that `path` is a safe relative filesystem path and join it
 /// with `root`.
