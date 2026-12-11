@@ -116,6 +116,8 @@ fn cdn(storage: S3Storage) -> axum_test::TestServer {
     axum_test::TestServer::new(api::router(api::AppState {
         storage: Arc::new(storage),
         presets: Arc::new(rendition::preset::NoopPresetStore),
+        embargo: None,
+        embargo_info_link: None,
         max_dimension: rendition::config::AppConfig::default().max_dimension,
         cache: Arc::new(MokaTransformCache::new(10, Duration::from_secs(60))),
         metrics: Arc::new(Metrics::new()),

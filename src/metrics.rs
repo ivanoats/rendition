@@ -22,6 +22,7 @@ pub struct Metrics {
     /// Total number of transform cache misses since process start.
     /// Prometheus name: `rendition_cache_misses_total`.
     cache_misses: AtomicU64,
+    embargo_rejections: AtomicU64,
 }
 
 impl Metrics {
@@ -30,6 +31,7 @@ impl Metrics {
         Self {
             cache_hits: AtomicU64::new(0),
             cache_misses: AtomicU64::new(0),
+            embargo_rejections: AtomicU64::new(0),
         }
     }
 
@@ -51,6 +53,15 @@ impl Metrics {
     /// Read the current value of `rendition_cache_misses_total`.
     pub fn cache_misses_total(&self) -> u64 {
         self.cache_misses.load(Ordering::Relaxed)
+    }
+
+    /// Increment once for each CDN request rejected with HTTP 451.
+    pub fn record_embargo_rejection(&self) {
+        self.embargo_rejections.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn embargo_rejections_total(&self) -> u64 {
+        self.embargo_rejections.load(Ordering::Relaxed)
     }
 }
 

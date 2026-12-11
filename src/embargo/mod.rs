@@ -1,8 +1,10 @@
 //! Exact-path embargo records and the storage contract used by the admin API and CDN.
 
+mod enforcer;
 mod store;
 
 use chrono::{DateTime, Utc};
+pub use enforcer::EmbargoEnforcer;
 use serde::{Deserialize, Deserializer, Serialize};
 pub use store::RedisEmbargoStore;
 

@@ -13,9 +13,10 @@ pub mod storage;
 pub mod transform;
 
 use api::AppState;
-use axum::{routing::get, Json, Router};
+use axum::{http::HeaderValue, routing::get, Json, Router};
 use cache::MokaTransformCache;
 use config::{AppConfig, StorageBackendKind};
+use embargo::{EmbargoEnforcer, RedisEmbargoStore};
 use metrics::Metrics;
 use preset::{NoopPresetStore, PresetStore};
 use serde_json::{json, Value};
@@ -30,6 +31,10 @@ pub enum AppBuildError {
     /// credential chain failure, etc.).
     #[error("failed to build S3 backend: {0}")]
     S3(#[from] storage::StorageError),
+    #[error("failed to initialise the embargo store: {0}")]
+    Embargo(#[from] embargo::EmbargoStoreError),
+    #[error(transparent)]
+    Config(#[from] config::ConfigError),
 }
 
 /// Build the Axum application router from a loaded [`AppConfig`].
@@ -45,20 +50,31 @@ pub async fn build_app_with_presets(
     config: &AppConfig,
     presets: Arc<dyn PresetStore>,
 ) -> Result<Router, AppBuildError> {
-    let cache = Arc::new(MokaTransformCache::new(
-        config.cache_max_entries,
-        config.cache_ttl(),
-    ));
-    let metrics = Arc::new(Metrics::new());
+    let info_link = config.embargo_info_link()?;
+    let embargo = match &config.redis_url {
+        Some(url) => {
+            let store = RedisEmbargoStore::connect(url).await?;
+            Some(Arc::new(EmbargoEnforcer::new(
+                Arc::new(store),
+                config.embargo_cache_ttl(),
+            )))
+        }
+        None => {
+            tracing::warn!(
+                "CDN embargo enforcement is disabled because RENDITION_REDIS_URL is unset"
+            );
+            None
+        }
+    };
 
     let router = match config.storage_backend {
         StorageBackendKind::Local => {
             let storage = LocalStorage::new(&config.assets_path, config.local_timeout_ms);
-            wire_router(storage, cache, metrics, presets, config.max_dimension)
+            wire_router(storage, config, presets, embargo, info_link)
         }
         StorageBackendKind::S3 => {
             let storage = S3Storage::new(&config.s3).await?;
-            wire_router(storage, cache, metrics, presets, config.max_dimension)
+            wire_router(storage, config, presets, embargo, info_link)
         }
     };
     Ok(router)
@@ -66,10 +82,10 @@ pub async fn build_app_with_presets(
 
 fn wire_router<S>(
     storage: S,
-    cache: Arc<dyn cache::TransformCache>,
-    metrics: Arc<Metrics>,
+    config: &AppConfig,
     presets: Arc<dyn PresetStore>,
-    max_dimension: u32,
+    embargo: Option<Arc<EmbargoEnforcer>>,
+    embargo_info_link: Option<HeaderValue>,
 ) -> Router
 where
     S: StorageBackend + Clone + Send + Sync + 'static,
@@ -77,9 +93,14 @@ where
     let state = AppState {
         storage: Arc::new(storage),
         presets,
-        cache,
-        metrics,
-        max_dimension,
+        embargo,
+        embargo_info_link,
+        cache: Arc::new(MokaTransformCache::new(
+            config.cache_max_entries,
+            config.cache_ttl(),
+        )),
+        metrics: Arc::new(Metrics::new()),
+        max_dimension: config.max_dimension,
     };
     Router::new()
         .route("/health", get(health_check))

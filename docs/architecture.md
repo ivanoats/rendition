@@ -65,7 +65,7 @@ C4Container
         Container(admin_api, "Admin API Handler", "Rust · Axum 0.7 · 127.0.0.1:3001", "Separate internal listener (ADR-0013). Routes /admin/* behind AuthLayer. Validates OIDC JWT (jsonwebtoken, ADR-0016) or API key hash. Manages embargoes, presets, cache purge.")
         Container(health, "Health Endpoints", "Rust · async fn", "GET /health/live — always 200. GET /health/ready — checks storage + embargo store + circuit breaker state.")
         Container(metrics, "Metrics Endpoint", "Rust · prometheus crate", "GET /metrics — Prometheus text format. Cache hits/misses, request latency histograms, storage errors, embargo rejections.")
-        Container(embargo, "Embargo Enforcer", "Rust · src/embargo/", "Checks active embargo records for the requested asset path. In-process HashMap cache (10 s TTL) in front of the embargo store.")
+        Container(embargo, "Embargo Enforcer", "Rust · src/embargo/", "Checks the asset and visible watermark using a bounded read-through cache with a configurable 30 s default TTL.")
         Container(cache, "Transform Cache", "Rust · moka · src/cache.rs", "Thread-safe LRU cache keyed on SHA-256(path + params). Bounded by RENDITION_CACHE_MAX_ENTRIES (default 1 000). TTL per entry.")
         Container(pipeline, "Transform Pipeline", "Rust · libvips 8.x · src/transform/", "Decodes source bytes. Applies crop, resize, watermark, rotate, flip, and sharpen in sequence. Encodes to target format. fmt=auto resolves via Accept header.")
         Container(storage_adapters, "Storage Adapters", "Rust · trait StorageBackend · src/storage/", "LocalStorage and S3Storage. S3Storage includes a circuit breaker (configurable threshold/cooldown). Chosen at startup via config.")
@@ -143,7 +143,7 @@ C4Component
         Component(preset_store_trait, "preset::PresetStore", "pub trait", "get/put/update/delete/list. Implemented by RedisPresetStore.")
         Component(redis_preset, "preset::RedisPresetStore", "PresetStore impl", "fred crate. key namespace preset:{name}. Shares Redis connection pool with RedisEmbargoStore.")
 
-        Component(embargo_enforcer, "embargo::EmbargoEnforcer", "pub struct", "In-process HashMap<path, EmbargoRecord> with 10 s TTL. On miss, reads from EmbargoStore trait. Returns Some(EmbargoRecord) if asset is currently embargoed.")
+        Component(embargo_enforcer, "embargo::EmbargoEnforcer", "pub struct", "Caches embargo records and misses per path. Rechecks Redis at the TTL or release time. Known active holds continue to block during an outage.")
         Component(embargo_store_trait, "embargo::EmbargoStore", "pub trait", "get/put/update/delete/list_active. Single implementation: RedisEmbargoStore (fred crate, ADR-0010). Key namespace embargo:{path}. Native TTL via EXPIREAT.")
 
         Component(cache_trait, "cache::TransformCache", "pub trait", "get(key) → Option<CachedResponse>. put(key, response). Implemented by MokaTransformCache. Embargoed assets must not be stored.")

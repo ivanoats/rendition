@@ -107,6 +107,9 @@ pub struct AppConfig {
     #[serde(default = "default_embargo_cache_ttl_seconds")]
     pub embargo_cache_ttl_seconds: u64,
 
+    /// Optional public policy page linked from HTTP 451 responses.
+    pub embargo_info_url: Option<Url>,
+
     /// OIDC configuration. `None` if no OIDC env vars are set.
     #[serde(flatten)]
     pub oidc: OidcConfig,
@@ -316,6 +319,7 @@ impl Default for AppConfig {
             public_base_url: None,
             redis_url: None,
             embargo_cache_ttl_seconds: default_embargo_cache_ttl_seconds(),
+            embargo_info_url: None,
             oidc: OidcConfig::default(),
             admin_api_keys: Vec::new(),
             otel_endpoint: None,
@@ -525,7 +529,31 @@ impl AppConfig {
             })?;
         }
 
+        self.embargo_info_link()?;
         Ok(())
+    }
+
+    pub(crate) fn embargo_info_link(&self) -> Result<Option<axum::http::HeaderValue>, ConfigError> {
+        let Some(url) = &self.embargo_info_url else {
+            return Ok(None);
+        };
+        let invalid = || {
+            ConfigError::Validation(
+                "RENDITION_EMBARGO_INFO_URL must be a public HTTP(S) URL without credentials"
+                    .into(),
+            )
+        };
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.as_str().contains(['<', '>'])
+        {
+            return Err(invalid());
+        }
+        format!("<{url}>; rel=\"blocked-by\"")
+            .parse()
+            .map(Some)
+            .map_err(|_| invalid())
     }
 
     /// Convenience accessor for the cache TTL as a `Duration`.
@@ -568,6 +596,7 @@ impl fmt::Debug for AppConfig {
                 &self.redis_url.as_ref().map(|_| REDACTED), // hostname may carry creds
             )
             .field("embargo_cache_ttl_seconds", &self.embargo_cache_ttl_seconds)
+            .field("embargo_info_url", &self.embargo_info_url)
             .field("oidc", &self.oidc)
             .field(
                 "admin_api_keys",

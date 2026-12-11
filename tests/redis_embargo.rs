@@ -1,7 +1,10 @@
 //! Run with a container engine and cargo test --test redis_embargo -- --ignored.
 use std::time::Duration;
 
+use axum::http::{header, HeaderValue, StatusCode};
+use axum_test::TestServer;
 use chrono::{TimeDelta, Utc};
+use rendition::config::AppConfig;
 use rendition::embargo::{
     EmbargoRecord, EmbargoStore, EmbargoStoreError, EmbargoUpdate, RedisEmbargoStore,
 };
@@ -25,10 +28,14 @@ async fn redis() -> ContainerAsync<Redis> {
         .unwrap()
 }
 
-async fn connect(redis: &ContainerAsync<Redis>) -> RedisEmbargoStore {
+async fn redis_url(redis: &ContainerAsync<Redis>) -> String {
     let host = redis.get_host().await.unwrap();
     let port = redis.get_host_port_ipv4(6379).await.unwrap();
-    RedisEmbargoStore::connect(&format!("redis://{host}:{port}"))
+    format!("redis://{host}:{port}")
+}
+
+async fn connect(redis: &ContainerAsync<Redis>) -> RedisEmbargoStore {
+    RedisEmbargoStore::connect(&redis_url(redis).await)
         .await
         .unwrap()
 }
@@ -52,6 +59,107 @@ fn record(path: &str) -> EmbargoRecord {
         Some("Launch".into()),
     )
     .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires a Redis testcontainer"]
+async fn configured_cdn_rechecks_embargoes_before_serving_warm_images_and_composites() {
+    let redis = redis().await;
+    let store = connect(&redis).await;
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["base.png", "mark.png"] {
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([12, 30, 60, 255]))
+            .save(dir.path().join(name))
+            .unwrap();
+    }
+    let config = AppConfig {
+        redis_url: Some(redis_url(&redis).await),
+        embargo_cache_ttl_seconds: 0,
+        assets_path: dir.path().into(),
+        embargo_info_url: Some("https://example.com/media-policy".parse().unwrap()),
+        ..Default::default()
+    };
+    let server = TestServer::new(rendition::build_app(&config).await.unwrap()).unwrap();
+    let plain = "/cdn/base.png";
+    let composite = || server.get(plain).add_query_param("layer", "mark.png");
+    server.get(plain).await.assert_status_ok();
+    composite().await.assert_status_ok();
+    // Both variants now exist only in the transform cache.
+    for name in ["base.png", "mark.png"] {
+        std::fs::remove_file(dir.path().join(name)).unwrap();
+    }
+    store.put(record("base.png")).await.unwrap();
+    let denied = server
+        .get(plain)
+        .add_header(header::RANGE, HeaderValue::from_static("bytes=0-7"))
+        .await;
+    denied.assert_status(StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS);
+    denied.assert_text("asset unavailable");
+    assert_eq!(
+        denied.headers()[header::LINK],
+        "<https://example.com/media-policy>; rel=\"blocked-by\""
+    );
+    store.delete("base.png").await.unwrap();
+    store.put(record("mark.png")).await.unwrap();
+    server.get(plain).await.assert_status_ok();
+    composite()
+        .await
+        .assert_status(StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS);
+    store.delete("mark.png").await.unwrap();
+    composite().await.assert_status_ok();
+}
+
+#[tokio::test]
+#[ignore = "requires a Redis testcontainer"]
+async fn cached_release_time_rechecks_redis_for_expiry_or_extension() {
+    let redis = redis().await;
+    let store = connect(&redis).await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = AppConfig {
+        redis_url: Some(redis_url(&redis).await),
+        assets_path: dir.path().into(),
+        ..Default::default()
+    };
+    let server = TestServer::new(rendition::build_app(&config).await.unwrap()).unwrap();
+    let deadline = Utc::now() + TimeDelta::seconds(2);
+    for path in ["release.mp4", "extended.mp4"] {
+        std::fs::write(dir.path().join(path), b"video bytes").unwrap();
+        store
+            .put(EmbargoRecord {
+                embargo_until: deadline,
+                ..record(path)
+            })
+            .await
+            .unwrap();
+        server
+            .get(&format!("/cdn/{path}"))
+            .await
+            .assert_status(StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS);
+    }
+    store
+        .update(
+            "extended.mp4",
+            EmbargoUpdate {
+                embargo_until: Some(Utc::now() + TimeDelta::hours(1)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(
+        (deadline - Utc::now()).to_std().unwrap_or_default() + Duration::from_millis(20),
+    )
+    .await;
+    let released = server
+        .get("/cdn/release.mp4")
+        .add_header(header::RANGE, HeaderValue::from_static("bytes=0-4"))
+        .await;
+    released.assert_status(StatusCode::PARTIAL_CONTENT);
+    released.assert_text("video");
+    server
+        .get("/cdn/extended.mp4")
+        .await
+        .assert_status(StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS);
 }
 
 #[tokio::test]

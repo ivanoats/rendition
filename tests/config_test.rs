@@ -258,6 +258,27 @@ fn invalid_redis_url_fails() {
     });
 }
 
+#[test]
+fn embargo_policy_link_requires_a_public_http_url() {
+    let key = "RENDITION_EMBARGO_INFO_URL";
+    for value in ["file:///policy", "https://user:pass@example.com/policy"] {
+        with_env(&[(key, value)], || {
+            assert!(matches!(AppConfig::load(), Err(ConfigError::Validation(_))));
+        });
+    }
+    let url = "https://example.com/media-policy";
+    with_env(&[(key, url)], || {
+        assert_eq!(
+            AppConfig::load()
+                .unwrap()
+                .embargo_info_url
+                .unwrap()
+                .as_str(),
+            url
+        );
+    });
+}
+
 // ---- Security: Debug redacts secrets ---------------------------------------
 
 #[test]
